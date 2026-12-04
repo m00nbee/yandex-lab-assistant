@@ -1,0 +1,67 @@
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import RLock
+from uuid import UUID
+
+from pydantic import BaseModel
+
+from .schemas import UserProfile
+
+
+def write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    ) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        temporary_path.write_text(content, encoding="utf-8")
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def write_model(path: Path, value: BaseModel) -> None:
+    write_text(path, value.model_dump_json(indent=2) + "\n")
+
+
+class Files:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.profile_path = root / "data/memory/user_profile.json"
+        self.trace_path = root / "logs/trace.jsonl"
+        self._profile_lock = RLock()
+
+    def session(self, session_id: UUID) -> Path:
+        return self.root / "data/sessions" / str(session_id)
+
+    def turn(self, session_id: UUID, turn_id: UUID) -> Path:
+        return self.session(session_id) / "turns" / str(turn_id)
+
+    def profile(self) -> UserProfile:
+        with self._profile_lock:
+            if self.profile_path.exists():
+                return UserProfile.model_validate_json(self.profile_path.read_bytes())
+            return UserProfile()
+
+    def update_profile(self, profile: UserProfile) -> None:
+        with self._profile_lock:
+            write_model(self.profile_path, profile)
+
+    def clear_profile(self) -> None:
+        with self._profile_lock:
+            self.profile_path.unlink(missing_ok=True)
+
+    def add_kit_item(self, item: str) -> None:
+        with self._profile_lock:
+            profile = self.profile()
+            if item not in profile.available_kit:
+                profile.available_kit.append(item)
+                self.update_profile(profile)
+
+    def trace(self, **fields: object) -> None:
+        self.trace_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.trace_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(fields, ensure_ascii=False) + "\n")

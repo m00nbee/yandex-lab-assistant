@@ -1,4 +1,8 @@
 .env
 __pycache__/
-.vscode 
+.vscode/
+.pytest_cache/
+data/sessions/
+data/memory/
+logs/
 
