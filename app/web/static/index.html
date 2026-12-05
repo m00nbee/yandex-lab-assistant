@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI-Лаборант</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar left">
+    <h1>AI-Лаборант</h1>
+    <p id="mode" class="mode" hidden></p>
+    <button id="new-session" class="primary">+ Новый диалог</button>
+    <ul id="sessions" class="sessions"></ul>
+  </aside>
+
+  <main class="chat">
+    <div id="messages" class="messages" aria-live="polite"></div>
+    <div id="actions" class="actions"></div>
+    <form id="composer" class="composer">
+      <div id="clarify-hint" class="hint" hidden>Ответьте на уточняющий вопрос — диагностика продолжится.</div>
+      <textarea id="text" rows="3" maxlength="4000"
+        placeholder="Опишите симптом: «светодиод не горит», «стабилизатор греется»…"></textarea>
+      <div class="row">
+        <label class="file">
+          📷 <span id="file-name">Фото платы</span>
+          <input id="image" type="file" accept="image/jpeg,image/png,image/webp">
+        </label>
+        <input id="kit-item" type="text" maxlength="120"
+          placeholder="Деталь из моего набора (необязательно)">
+        <button id="send" type="submit" class="primary">Отправить</button>
+      </div>
+      <div id="error" class="error" hidden></div>
+    </form>
+  </main>
+
+  <aside class="sidebar right">
+    <nav class="tabs">
+      <button data-tab="sources" class="active">Источники</button>
+      <button data-tab="memory">Память</button>
+    </nav>
+
+    <section id="tab-sources" class="tab">
+      <h2>Источники последнего ответа</h2>
+      <ul id="sources" class="sources"><li class="muted">Пока нет</li></ul>
+      <h2>Поиск по базе даташитов</h2>
+      <p id="rag-stats" class="muted"></p>
+      <form id="rag-form" class="inline">
+        <input id="rag-query" type="search" maxlength="300" placeholder="BC547 распиновка">
+        <button type="submit">Найти</button>
+      </form>
+      <ul id="rag-results" class="sources"></ul>
+    </section>
+
+    <section id="tab-memory" class="tab" hidden>
+      <h2>Долговременная память</h2>
+      <p class="muted">Хранится в data/memory/user_profile.json. Новые факты из диалога
+        попадают сюда только после подтверждения.</p>
+      <label>Уровень подготовки
+        <input id="skill-level" type="text" maxlength="120" placeholder="beginner">
+      </label>
+      <label>Единицы измерения
+        <input id="preferred-units" type="text" maxlength="120" placeholder="mA, V, Ohm">
+      </label>
+      <h3>Мой набор деталей</h3>
+      <ul id="kit-list" class="items"></ul>
+      <form class="inline add" data-list="available_kit">
+        <input type="text" maxlength="120" placeholder="Добавить деталь"><button>+</button>
+      </form>
+      <h3>Прошлые ошибки</h3>
+      <ul id="mistakes-list" class="items"></ul>
+      <form class="inline add" data-list="past_mistakes">
+        <input type="text" maxlength="120" placeholder="Добавить запись"><button>+</button>
+      </form>
+      <div class="row">
+        <button id="save-profile" class="primary">Сохранить</button>
+        <button id="clear-profile" class="danger">Очистить память</button>
+      </div>
+      <p id="profile-status" class="muted"></p>
+    </section>
+  </aside>
+</body>
+</html>

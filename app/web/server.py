@@ -1,0 +1,342 @@
+"""FastAPI web chat over the orchestrator contract.
+
+The page talks only to this JSON API. Images are stored in the turn directory as
+image.<ext> before Orchestrator.handle runs, so Vision finds them next to input.json.
+"""
+
+import json
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+from urllib.parse import quote, urlsplit
+from uuid import UUID, uuid4
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ValidationError
+
+from ..agents import safety
+from ..orchestrator import Orchestrator
+from ..rag.index import IndexNotBuilt, load_index
+from ..schemas import DiagnosticReport, Event, PendingAction, SessionState, UserProfile
+
+STATIC_DIR = Path(__file__).parent / "static"
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_PROFILE_ITEM = 120
+MAX_PROFILE_ITEMS = 100
+ACTION_LABELS = {
+    "confirm_power_off": "Питание отключено, продолжить",
+    "save_kit_item": "Сохранить в профиль",
+}
+OcrAdapter = Callable[[Path], Awaitable[str]]
+
+
+def image_extension(data: bytes) -> str | None:
+    """Trust file signatures, not the browser's content type."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+class Decision(BaseModel):
+    decision: Literal["approve", "reject"]
+
+
+class ChatLog:
+    """Visible dialog history in data/sessions/{id}/chat.jsonl (the state keeps only the last reply)."""
+
+    def __init__(self, orchestrator: Orchestrator) -> None:
+        self.files = orchestrator.files
+
+    def path(self, session_id: UUID) -> Path:
+        return self.files.session(session_id) / "chat.jsonl"
+
+    def read(self, session_id: UUID) -> list[dict]:
+        path = self.path(session_id)
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+    def append(self, session_id: UUID, entry: dict) -> dict:
+        entry = {"time": datetime.now(timezone.utc).isoformat(), **entry}
+        with self.path(session_id).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return entry
+
+
+def create_app(
+    orchestrator: Orchestrator,
+    *,
+    docs_dir: Path,
+    index_dir: Path | None = None,
+    ocr: OcrAdapter | None = None,
+    mode_label: str = "",
+) -> FastAPI:
+    app = FastAPI(title="AI-Лаборант", docs_url=None, redoc_url=None, openapi_url=None)
+    files = orchestrator.files
+    chat = ChatLog(orchestrator)
+    docs_root = docs_dir.resolve()
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' blob:; object-src 'none'; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        )
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    def load_state(session_id: UUID) -> SessionState:
+        try:
+            return orchestrator.get_session(session_id)
+        except FileNotFoundError:
+            raise HTTPException(404, "Диалог не найден") from None
+
+    def action_view(action: PendingAction) -> dict:
+        label = ACTION_LABELS[action.kind]
+        if action.kind == "save_kit_item" and action.value:
+            label = f"{label}: {action.value}"
+        return {"id": str(action.id), "kind": action.kind, "label": label}
+
+    def state_view(state: SessionState) -> dict:
+        return {
+            "id": str(state.id),
+            "status": state.status,
+            "question": state.question.question if state.question else None,
+            "pending": [action_view(action) for action in state.pending],
+        }
+
+    def source_url(kind: str, source: str, page: int | None) -> str | None:
+        if kind == "rag":
+            candidate = docs_root / source
+            if Path(source).name == source and candidate.is_file():
+                return f"/files/docs/{quote(source)}" + (f"#page={page}" if page else "")
+            return None
+        parts = urlsplit(source)
+        # Only plain web links: a javascript: or data: source must never become a link.
+        return source if parts.scheme in {"http", "https"} and parts.netloc else None
+
+    def sources_for(state: SessionState, turn_id: UUID) -> list[dict]:
+        """Sources of a reply only when that turn produced a diagnosis that passed safety."""
+        if state.status in {"blocked", "failed"} or state.netlist_turn != turn_id:
+            return []
+        path = files.turn(state.id, turn_id) / "03_specs_and_sim.json"
+        if not path.exists():
+            return []
+        report = DiagnosticReport.model_validate_json(path.read_bytes())
+        return [
+            {
+                "kind": item.kind, "source": item.source, "page": item.page,
+                "text": item.text, "url": source_url(item.kind, item.source, item.page),
+            }
+            for item in report.evidence
+        ]
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.get("/api/config")
+    async def config() -> dict:
+        return {"mode_label": mode_label, "max_image_bytes": MAX_IMAGE_BYTES}
+
+    @app.get("/api/sessions")
+    async def list_sessions() -> list[dict]:
+        sessions = []
+        for state_path in (files.root / "data/sessions").glob("*/state.json"):
+            try:
+                session_id = UUID(state_path.parent.name)
+                state = orchestrator.get_session(session_id)
+            except (ValueError, ValidationError):
+                continue
+            first = next((m for m in chat.read(session_id) if m["role"] == "user"), None)
+            title = (first["text"] if first else "Новый диалог")[:60]
+            sessions.append({
+                "id": str(session_id), "title": title, "status": state.status,
+                "updated": state_path.stat().st_mtime,
+            })
+        return sorted(sessions, key=lambda item: item["updated"], reverse=True)
+
+    @app.post("/api/sessions", status_code=201)
+    async def new_session() -> dict:
+        return state_view(orchestrator.new_session())
+
+    @app.get("/api/sessions/{session_id}")
+    async def get_session(session_id: UUID) -> dict:
+        state = load_state(session_id)
+        return {"state": state_view(state), "messages": chat.read(session_id)}
+
+    @app.get("/api/sessions/{session_id}/turns/{turn_id}/image")
+    async def turn_image(session_id: UUID, turn_id: UUID) -> FileResponse:
+        turn = files.turn(session_id, turn_id)
+        for extension in ("jpg", "png", "webp"):
+            if (turn / f"image.{extension}").is_file():
+                return FileResponse(turn / f"image.{extension}")
+        raise HTTPException(404, "Изображение не найдено")
+
+    @app.post("/api/sessions/{session_id}/messages")
+    async def send_message(
+        session_id: UUID,
+        text: str = Form(""),
+        kit_item: str = Form(""),
+        image: UploadFile | None = File(None),
+    ) -> dict:
+        state = load_state(session_id)
+        text = text.strip()
+        if not text:
+            raise HTTPException(400, "Опишите симптом или ответьте на вопрос текстом")
+        data = b""
+        extension = None
+        if image is not None and image.filename:
+            data = await image.read(MAX_IMAGE_BYTES + 1)
+            if len(data) > MAX_IMAGE_BYTES:
+                raise HTTPException(413, "Фото больше 10 МБ")
+            extension = image_extension(data)
+            if extension is None:
+                files.trace(
+                    time=datetime.now(timezone.utc).isoformat(), session_id=str(session_id),
+                    stage="web_upload", outcome="rejected", error_type="unsupported_image",
+                )
+                raise HTTPException(415, "Поддерживаются только JPEG, PNG и WebP")
+
+        event_id = uuid4()
+        turn = files.turn(session_id, event_id)
+        image_path = None
+        if extension is not None:
+            image_path = turn / f"image.{extension}"
+            image_path.parent.mkdir(parents=True, exist_ok=True)
+            image_path.write_bytes(data)
+        recognized = await ocr(image_path) if ocr is not None and image_path is not None else ""
+        clarify = state.question is not None
+        try:
+            event = Event(
+                id=event_id, kind="clarify" if clarify else "message", text=text,
+                target=state.question.id if clarify else None,
+                ocr=recognized, kit_item=kit_item.strip() or None,
+            )
+        except ValidationError as error:
+            raise HTTPException(422, error.errors(include_url=False, include_context=False)) from None
+
+        user_entry = chat.append(session_id, {
+            "role": "user", "text": text, "turn": str(event_id),
+            "image": image_path is not None, "kit_item": event.kit_item,
+            "clarification": clarify,
+        })
+        try:
+            state = await orchestrator.handle(session_id, event)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+        reply = chat.append(session_id, {
+            "role": "assistant", "text": state.reply, "turn": str(event_id),
+            "status": state.status, "question": state.status == "waiting_clarification",
+            "sources": sources_for(state, event_id),
+        })
+        return {"state": state_view(state), "messages": [user_entry, reply]}
+
+    @app.post("/api/sessions/{session_id}/actions/{action_id}")
+    async def resolve_action(session_id: UUID, action_id: UUID, body: Decision) -> dict:
+        state = load_state(session_id)
+        action = next((item for item in state.pending if item.id == action_id), None)
+        if action is None:
+            raise HTTPException(409, "Действие уже обработано или не найдено")
+        before = state.reply
+        try:
+            state = await orchestrator.handle(
+                session_id, Event(kind=body.decision, target=str(action_id))
+            )
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+        mark = "✓" if body.decision == "approve" else "✗ Отклонено:"
+        user_entry = chat.append(session_id, {
+            "role": "user", "text": f"{mark} {action_view(action)['label']}", "action": True,
+        })
+        if state.reply.startswith(before):
+            delta = state.reply[len(before):].strip()
+        else:
+            delta = state.reply.strip()
+        reply = chat.append(session_id, {
+            "role": "assistant", "status": state.status,
+            "text": delta or ("Действие отклонено." if body.decision == "reject" else "Принято."),
+        })
+        return {"state": state_view(state), "messages": [user_entry, reply]}
+
+    @app.get("/api/profile")
+    async def get_profile() -> UserProfile:
+        return files.profile()
+
+    @app.put("/api/profile")
+    async def put_profile(profile: UserProfile) -> UserProfile:
+        def clean(values: list[str]) -> list[str]:
+            items = list(dict.fromkeys(value.strip() for value in values if value.strip()))
+            if len(items) > MAX_PROFILE_ITEMS:
+                raise HTTPException(400, f"Не больше {MAX_PROFILE_ITEMS} записей в списке")
+            return items
+
+        profile = UserProfile(
+            skill_level=(profile.skill_level or "").strip() or None,
+            available_kit=clean(profile.available_kit),
+            past_mistakes=clean(profile.past_mistakes),
+            preferred_units=(profile.preferred_units or "").strip() or None,
+        )
+        values = [profile.skill_level or "", profile.preferred_units or ""]
+        values += profile.available_kit + profile.past_mistakes
+        if any(len(value) > MAX_PROFILE_ITEM for value in values):
+            raise HTTPException(400, f"Запись длиннее {MAX_PROFILE_ITEM} символов")
+        # The profile is later read by the Tutor model: refuse to store an injection.
+        if any(not safety.inspect("user_input", value).is_safe for value in values):
+            raise HTTPException(400, "Запись заблокирована проверкой безопасности")
+        files.update_profile(profile)
+        return profile
+
+    @app.delete("/api/profile")
+    async def clear_profile() -> UserProfile:
+        files.clear_profile()
+        return files.profile()
+
+    @app.get("/api/rag/stats")
+    async def rag_stats() -> dict:
+        try:
+            meta = load_index(index_dir).meta
+        except IndexNotBuilt:
+            return {"built": False}
+        return {
+            "built": True,
+            **{key: meta[key] for key in (
+                "total_documents", "total_pages", "total_chunks", "flagged_chunks",
+                "embedding_model", "built_at",
+            )},
+        }
+
+    @app.get("/api/rag/search")
+    async def rag_search(q: str, top_k: int = 5) -> list[dict]:
+        q = q.strip()
+        if not q or len(q) > 300 or not 1 <= top_k <= 20:
+            raise HTTPException(400, "Запрос от 1 до 300 символов, top_k от 1 до 20")
+        try:
+            hits = load_index(index_dir).search(q, top_k)
+        except IndexNotBuilt:
+            raise HTTPException(503, "Индекс не построен: python -m app.rag build") from None
+        for hit in hits:
+            hit["url"] = source_url("rag", hit["file"], hit["page_number"])
+        return hits
+
+    @app.get("/files/docs/{name}")
+    async def document(name: str) -> FileResponse:
+        path = (docs_root / name).resolve()
+        if Path(name).name != name or path.parent != docs_root or path.suffix.lower() != ".pdf":
+            raise HTTPException(404, "Документ не найден")
+        if not path.is_file():
+            raise HTTPException(404, "Документ не найден")
+        return FileResponse(path, media_type="application/pdf", content_disposition_type="inline")
+
+    return app

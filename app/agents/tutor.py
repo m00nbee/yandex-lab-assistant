@@ -21,7 +21,11 @@ def run(turn: Path, question: str | None = None) -> str:
         reply = report.summary
         if report.risks:
             risks = ", ".join(RISK_NAMES[risk] for risk in report.risks)
-            reply = f"{POWER_WARNING}\n\nРезультат проверки указывает на риск: {risks}."
+            # The warning goes first (FR-5), but the diagnosis itself must stay visible.
+            reply = (
+                f"{POWER_WARNING}\n\nРезультат проверки указывает на риск: {risks}."
+                f"\n\n{report.summary}"
+            )
         citations = [
             f"{item.source}, стр. {item.page}" if item.page else item.source
             for item in report.evidence

@@ -1,8 +1,10 @@
+.venv/
 .env
 __pycache__/
 .vscode/
 .pytest_cache/
 data/sessions/
 data/memory/
+data/rag_index/
 logs/
-
+evaluation/reports/
