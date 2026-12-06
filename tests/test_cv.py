@@ -250,6 +250,92 @@ class CvOcrAndPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(1 for d in detections if d.type == "resistor"), 1)
         self.assertEqual(sum(1 for d in detections if d.type == "led"), 1)
 
+
+class CvStagedPipelineTest(unittest.TestCase):
+    def test_staged_pipeline_order_and_board_dependent_strategies(self):
+        from app.cv import pipeline as cv_pipeline
+        from app.cv.board import detect_board_type
+        from app.cv.connections import recognize_connections
+
+        # 1. Verify strict Stage 1 -> Stage 2 -> Stage 3 execution order in run_cv_stage
+        call_order: list[str] = []
+        orig_board = cv_pipeline.detect_board_type
+        orig_conn = cv_pipeline.recognize_connections
+        orig_comp = cv_pipeline.detect_components
+
+        def spy_board(*args, **kwargs):
+            call_order.append("stage1_board")
+            return orig_board(*args, **kwargs)
+
+        def spy_conn(*args, **kwargs):
+            call_order.append("stage2_connections")
+            return orig_conn(*args, **kwargs)
+
+        def spy_comp(*args, **kwargs):
+            call_order.append("stage3_objects")
+            return orig_comp(*args, **kwargs)
+
+        bb_img = make_breadboard_image(occlude_led=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bb.jpg"
+            cv2.imwrite(str(path), bb_img)
+            with patch.object(cv_pipeline, "detect_board_type", side_effect=spy_board), \
+                 patch.object(cv_pipeline, "recognize_connections", side_effect=spy_conn), \
+                 patch.object(cv_pipeline, "detect_components", side_effect=spy_comp):
+                summary, _, _ = run_cv_stage(path, config=CvConfig(yolo_enabled=False, ocr_enabled=False))
+
+        self.assertEqual(call_order, ["stage1_board", "stage2_connections", "stage3_objects"])
+        self.assertEqual(summary["board"]["board_type"], "breadboard")
+        self.assertEqual(summary["connection_strategy"]["strategy_name"], "breadboard_rails_and_jumpers")
+        self.assertEqual([s["stage"] for s in summary["stages"]], [1, 2, 3])
+        self.assertTrue(len(summary["components"]) >= 2)
+
+        # 2. Verify PCB image chooses PCB copper trace/pad connection strategy
+        pcb_img = np.full((480, 640, 3), (38, 125, 38), dtype=np.uint8)  # green solder mask
+        # Two solder pads bridged by a bright copper/silver track, plus resistor across gap
+        cv2.line(pcb_img, (120, 220), (260, 220), (210, 220, 210), 6)
+        cv2.circle(pcb_img, (120, 220), 14, (220, 220, 220), -1)
+        cv2.circle(pcb_img, (120, 220), 5, (30, 30, 30), -1)
+        cv2.circle(pcb_img, (260, 220), 14, (220, 220, 220), -1)
+        cv2.circle(pcb_img, (260, 220), 5, (30, 30, 30), -1)
+        for px in (360, 440, 520, 180, 320, 480):
+            cv2.circle(pcb_img, (px, 120), 12, (220, 220, 220), -1)
+            cv2.circle(pcb_img, (px, 120), 4, (30, 30, 30), -1)
+        cv2.line(pcb_img, (360, 120), (520, 120), (210, 220, 210), 5)
+
+        pcb_board = detect_board_type(pcb_img)
+        self.assertEqual(pcb_board.board_type, "pcb")
+        self.assertEqual(pcb_board.recommended_connection_strategy, "pcb_traces_and_pads")
+        pcb_conn = recognize_connections(pcb_img, pcb_board)
+        self.assertEqual(pcb_conn.strategy_name, "pcb_traces_and_pads")
+        self.assertTrue(pcb_conn.traces or pcb_conn.pcb_nets)
+
+        # 3. Verify unknown/blank image falls back cautiously without hallucinating grid/traces
+        blank_img = np.full((360, 480, 3), (235, 235, 235), dtype=np.uint8)
+        unk_board = detect_board_type(blank_img)
+        self.assertEqual(unk_board.board_type, "unknown")
+        unk_conn = recognize_connections(blank_img, unk_board)
+        self.assertEqual(unk_conn.strategy_name, "generic_wire_fallback")
+
+    def test_yolo26_backend_compatibility_and_label_mapping(self):
+        from ultralytics import YOLO
+        from app.cv.detector import _LABEL_TO_TYPE, get_detector_metadata
+
+        meta = get_detector_metadata(CvConfig(yolo_weights="models/pcb-component-detection-yolo26s.pt"))
+        self.assertEqual(meta["model_family"], "yolo26")
+        self.assertEqual(_LABEL_TO_TYPE.get("switch/button"), "switch")
+        self.assertEqual(_LABEL_TO_TYPE.get("oscillator"), "clock")
+        self.assertEqual(_LABEL_TO_TYPE.get("electrolytic capacitor"), "electrolytic_capacitor")
+
+        # Verify local ultralytics runtime natively constructs and runs YOLO26 architecture offline
+        model = YOLO("yolo26n.yaml")
+        sample = np.zeros((320, 320, 3), dtype=np.uint8)
+        preds = model.predict(source=sample, imgsz=320, conf=0.25, verbose=False)
+        self.assertEqual(len(preds), 1)
+        self.assertTrue(hasattr(preds[0], "boxes"))
+
+
+class CvSchemasAndClarifyTest(unittest.TestCase):
     def test_schema_repair_and_confidence_gate(self):
         dirty = {
             "board_type": "BREADBOARD",
@@ -346,6 +432,8 @@ class CvOcrAndPipelineTest(unittest.IsolatedAsyncioTestCase):
         gnd = next(n for n in patched_pol.nets if n.id == "GND")
         self.assertIn("D1.A", gnd.pins)
 
+
+class CvAsyncPipelineTest(unittest.IsolatedAsyncioTestCase):
     async def test_vlm_429_raises_transient_and_succeeds_with_mock(self):
         cfg = CvConfig(vlm_api_key="test-key", yolo_enabled=False, ocr_enabled=False)
         req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")

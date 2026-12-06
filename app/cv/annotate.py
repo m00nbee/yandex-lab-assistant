@@ -5,8 +5,8 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from .analyzers import OcclusionEvent, WireSegment
 from .board import BoardAnalysis
+from .connections import OcclusionEvent, TraceSegment, WireSegment
 from .ocr import OcrBlock
 
 _TYPE_COLORS: dict[str, tuple[int, int, int]] = {
@@ -74,11 +74,12 @@ def render_annotated_image(
     occlusions: list[OcclusionEvent],
     *,
     wires: list[WireSegment] | None = None,
+    traces: list[TraceSegment] | None = None,
     ocr_blocks: list[OcrBlock] | None = None,
     source_filter: str | None = None,
     banner: str | None = None,
 ) -> np.ndarray:
-    """Create a Set-of-Mark annotated overlay with component IDs, detector source, grid, and occlusions."""
+    """Create a Set-of-Mark annotated overlay with component IDs, detector source, grid/traces, and occlusions."""
     canvas = image_bgr.copy()
 
     if source_filter in {None, "opencv"}:
@@ -100,6 +101,14 @@ def render_annotated_image(
                 else:
                     x_tick = (board.board_bbox[0] + 6) if board.board_bbox else 6
                     cv2.putText(canvas, f"C{idx}", (x_tick, col), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (80, 80, 80), 1)
+
+        if board.board_type == "pcb":
+            for px, py, radius in board.pcb_pads[:60]:
+                cv2.circle(canvas, (px, py), max(3, radius), (200, 220, 60), 1)
+            for tr in (traces or []):
+                cv2.line(canvas, tr.start, tr.end, (120, 240, 120), 2)
+                cv2.circle(canvas, tr.start, 3, (0, 220, 180), -1)
+                cv2.circle(canvas, tr.end, 3, (0, 220, 180), -1)
 
         for wire in (wires or []):
             cv2.line(canvas, wire.start, wire.end, (255, 255, 0), 2)
@@ -146,10 +155,13 @@ def render_yolo_vs_cv_panel(
     occlusions: list[OcclusionEvent],
     wires: list[WireSegment],
     ocr_blocks: list[OcrBlock],
+    *,
+    traces: list[TraceSegment] | None = None,
 ) -> np.ndarray:
-    """Create a side-by-side comparison showing YOLO detections on the left and OpenCV+OCR+Grid on the right."""
+    """Create a side-by-side comparison showing YOLO detections on the left and OpenCV+OCR+Wiring on the right."""
     yolo_count = sum(1 for c in components if c.get("detector_source") == "yolo")
     cv_count = sum(1 for c in components if c.get("detector_source") == "opencv")
+    trace_count = len(traces or [])
 
     left = render_annotated_image(
         image_bgr,
@@ -165,9 +177,13 @@ def render_yolo_vs_cv_panel(
         components,
         occlusions,
         wires=wires,
+        traces=traces,
         ocr_blocks=ocr_blocks,
         source_filter="opencv",
-        banner=f"OPENCV + GRID + OCR ({cv_count} boxes, {len(wires)} wires, {len(ocr_blocks)} OCR, board={board.board_type})",
+        banner=(
+            f"CV+WIRING ({cv_count} boxes, {len(wires)} wires, {trace_count} traces, "
+            f"{len(ocr_blocks)} OCR, {board.board_type}:{board.recommended_connection_strategy})"
+        ),
     )
     divider = np.full((left.shape[0], 6, 3), (60, 60, 60), dtype=np.uint8)
     return np.hstack([left, divider, right])

@@ -21,14 +21,19 @@ class RailBand:
 class BoardAnalysis:
     board_type: Literal["breadboard", "pcb", "unknown"]
     confidence: float
+    board_subtype: str = "unrecognized"
+    recommended_connection_strategy: str = "generic_wire_fallback"
     board_bbox: tuple[int, int, int, int] | None = None
     orientation: Literal["horizontal", "vertical"] = "horizontal"
     rails: list[RailBand] = field(default_factory=list)
     ravine_pos: int | None = None  # y (if horizontal) or x (if vertical)
     column_centers: list[int] = field(default_factory=list)
     holes_count: int = 0
+    rows_count: int = 0
     pcb_pads: list[tuple[int, int, int]] = field(default_factory=list)
     pcb_trace_components: int = 0
+    pcb_mask_kind: str | None = None
+    silkscreen_hits: int = 0
 
     def map_point_to_node(self, x: int, y: int) -> str | None:
         if self.board_type != "breadboard":
@@ -69,6 +74,8 @@ class BoardAnalysis:
     def to_summary(self) -> dict:
         return {
             "board_type": self.board_type,
+            "board_subtype": self.board_subtype,
+            "recommended_connection_strategy": self.recommended_connection_strategy,
             "confidence": round(self.confidence, 3),
             "board_bbox": list(self.board_bbox) if self.board_bbox else None,
             "orientation": self.orientation,
@@ -78,9 +85,12 @@ class BoardAnalysis:
             ],
             "ravine_pos": self.ravine_pos,
             "columns_detected": len(self.column_centers),
+            "rows_detected": self.rows_count,
             "holes_detected": self.holes_count,
             "pcb_pads_detected": len(self.pcb_pads),
             "pcb_trace_components": self.pcb_trace_components,
+            "pcb_mask_kind": self.pcb_mask_kind,
+            "silkscreen_hits": self.silkscreen_hits,
         }
 
 
@@ -89,18 +99,24 @@ def _cluster_1d(values: list[int], tolerance: float) -> list[int]:
         return []
     ordered = sorted(values)
     clusters: list[list[int]] = [[ordered[0]]]
+    max_span = max(tolerance * 2.2, 6.0)
     for val in ordered[1:]:
-        if val - clusters[-1][-1] <= tolerance:
-            clusters[-1].append(val)
+        cur = clusters[-1]
+        center = sum(cur) / len(cur)
+        if abs(val - center) <= tolerance and (val - cur[0]) <= max_span:
+            cur.append(val)
         else:
             clusters.append([val])
-    return [int(round(sum(c) / len(c))) for c in clusters]
+    # Filter noisy 1-point outliers only when a dense grid of multi-point clusters exists.
+    dense = [c for c in clusters if len(c) >= 2]
+    chosen = dense if len(dense) >= 4 else clusters
+    return [int(round(sum(c) / len(c))) for c in chosen]
 
 
 def _detect_breadboard_region(hsv: np.ndarray) -> tuple[tuple[int, int, int, int] | None, float]:
     h, w = hsv.shape[:2]
-    # Breadboard plastic body is bright and low-to-moderate saturation (handles warm tungsten lighting).
-    white_mask = cv2.inRange(hsv, np.array([0, 0, 125]), np.array([180, 115, 255]))
+    # Breadboard plastic body is bright and low-to-moderate saturation (including warm tungsten/ivory lighting).
+    white_mask = cv2.inRange(hsv, np.array([0, 0, 115]), np.array([180, 130, 255]))
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
     cleaned = cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, kernel)
     cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_OPEN, kernel)
@@ -126,27 +142,29 @@ def _detect_power_rails(
     bh = max(1, y2 - y1)
     roi = hsv[y1:y2, x1:x2]
 
-    red1 = cv2.inRange(roi, np.array([0, 80, 65]), np.array([12, 255, 255]))
-    red2 = cv2.inRange(roi, np.array([166, 80, 65]), np.array([180, 255, 255]))
+    red1 = cv2.inRange(roi, np.array([0, 70, 55]), np.array([12, 255, 255]))
+    red2 = cv2.inRange(roi, np.array([165, 70, 55]), np.array([180, 255, 255]))
     red_mask = cv2.bitwise_or(red1, red2)
-    blue_mask = cv2.inRange(roi, np.array([95, 80, 65]), np.array([135, 255, 255]))
+    blue_mask = cv2.inRange(roi, np.array([92, 70, 55]), np.array([135, 255, 255]))
 
     orientation: Literal["horizontal", "vertical"] = "vertical" if bh > bw * 1.25 else "horizontal"
     rails: list[RailBand] = []
 
     for polarity, mask in (("+", red_mask), ("-", blue_mask)):
         if orientation == "horizontal":
-            k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, bw // 20), 3))
+            k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, bw // 18), 5))
         else:
-            k = cv2.getStructuringElement(cv2.MORPH_RECT, (3, max(15, bh // 20)))
+            k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, max(15, bh // 18)))
         closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
         contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for cnt in contours:
             cx, cy, cw, ch = cv2.boundingRect(cnt)
+            (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
+            major, minor = max(rw, rh), max(1.0, min(rw, rh))
             if orientation == "horizontal":
-                is_stripe = cw >= bw * 0.35 and ch <= max(18, bh * 0.08)
+                is_stripe = cw >= bw * 0.30 and (ch <= max(24, bh * 0.11) or (major / minor) >= 10.0)
             else:
-                is_stripe = ch >= bh * 0.35 and cw <= max(18, bw * 0.08)
+                is_stripe = ch >= bh * 0.30 and (cw <= max(24, bw * 0.11) or (major / minor) >= 10.0)
             if not is_stripe:
                 continue
             pos = cy if orientation == "horizontal" else cx
@@ -231,18 +249,36 @@ def _detect_holes(
 _PCB_DESIGNATOR_RE = re.compile(r"^(?:R|C|D|Q|T|IC|U|J|P|F|EC|FR|FD|FZD)\s*\d+$", re.IGNORECASE)
 
 
+def _is_studio_white_backdrop(hsv: np.ndarray) -> tuple[bool, float]:
+    h, w = hsv.shape[:2]
+    total = float(h * w)
+    border = max(8, min(h, w) // 25)
+    border_mask = np.zeros((h, w), dtype=np.uint8)
+    border_mask[:border, :] = 255
+    border_mask[h - border :, :] = 255
+    border_mask[:, :border] = 255
+    border_mask[:, w - border :] = 255
+    neutral_white = cv2.inRange(hsv, np.array([0, 0, 212]), np.array([180, 38, 255]))
+    border_ratio = cv2.countNonZero(cv2.bitwise_and(neutral_white, border_mask)) / max(1.0, float(cv2.countNonZero(border_mask)))
+    fg_denom = max(total * 0.18, total - cv2.countNonZero(neutral_white))
+    return border_ratio >= 0.72, fg_denom
+
+
 def _detect_pcb_features(
     image_bgr: np.ndarray,
     hsv: np.ndarray,
     ocr_texts: list[str] | None = None,
-) -> tuple[float, list[tuple[int, int, int]], int, int]:
+) -> tuple[float, list[tuple[int, int, int]], int, int, str | None, bool]:
     h, w = hsv.shape[:2]
     total = float(h * w)
+    studio_backdrop, fg_denom = _is_studio_white_backdrop(hsv)
+    denom = fg_denom if studio_backdrop else total
+
     # Typical PCB solder-mask / phenolic substrate colors: green, blue, phenolic amber/yellow.
     green = cv2.inRange(hsv, np.array([35, 45, 35]), np.array([88, 255, 230]))
-    blue = cv2.inRange(hsv, np.array([95, 55, 35]), np.array([130, 255, 230]))
+    blue = cv2.inRange(hsv, np.array([92, 55, 35]), np.array([132, 255, 230]))
     phenolic = cv2.inRange(hsv, np.array([14, 55, 75]), np.array([34, 215, 235]))
-    mask_ratio = max(cv2.countNonZero(green), cv2.countNonZero(blue), cv2.countNonZero(phenolic)) / total
+    dark_mask = cv2.inRange(hsv, np.array([0, 0, 12]), np.array([180, 115, 72]))
 
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
@@ -270,13 +306,26 @@ def _detect_pcb_features(
         if _PCB_DESIGNATOR_RE.match(text.strip().replace(".", ""))
         or any(k in text.upper() for k in ("94V", "BOARD", "BRUCKE", "SN74", "7805", "LM358", "NE555"))
     )
+
+    mask_ratios = {
+        "green_solder_mask": cv2.countNonZero(green) / denom,
+        "blue_solder_mask": cv2.countNonZero(blue) / denom,
+        "phenolic_amber": cv2.countNonZero(phenolic) / total,
+    }
+    if studio_backdrop and len(pads) >= 4:
+        mask_ratios["dark_solder_mask"] = (cv2.countNonZero(dark_mask) / denom) * 0.85
+
+    dominant_kind, mask_ratio = max(mask_ratios.items(), key=lambda kv: kv[1])
+    pcb_mask_kind: str | None = dominant_kind if mask_ratio >= 0.08 else None
+    if pcb_mask_kind is None and silkscreen_hits >= 3:
+        pcb_mask_kind = "white_silkscreen"
     silk_score = min(0.65, silkscreen_hits * 0.14)
     pcb_score = min(1.0, mask_ratio * 1.4 + (0.25 if len(pads) >= 6 else 0.0) + silk_score)
-    return pcb_score, pads, trace_count, silkscreen_hits
+    return pcb_score, pads, trace_count, silkscreen_hits, pcb_mask_kind, studio_backdrop
 
 
 def analyze_board(image_bgr: np.ndarray, ocr_texts: list[str] | None = None) -> BoardAnalysis:
-    """Classify board type and extract breadboard topology or single-layer PCB features."""
+    """Stage 1: Classify board type (breadboard / pcb / unknown) and extract surface geometry."""
     h, w = image_bgr.shape[:2]
     hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
@@ -288,47 +337,82 @@ def analyze_board(image_bgr: np.ndarray, ocr_texts: list[str] | None = None) -> 
     rails, orientation = _detect_power_rails(hsv, board_bbox)
     columns, ravine_pos, holes_count, rows_count = _detect_holes(gray, board_bbox, orientation)
 
+    pcb_score, pads, trace_count, silkscreen_hits, pcb_mask_kind, studio_backdrop = _detect_pcb_features(
+        image_bgr, hsv, ocr_texts=ocr_texts
+    )
+
     breadboard_score = 0.0
-    if 0.15 < white_score < 0.96:
+    if not studio_backdrop and (0.15 < white_score < 0.96 or (white_score >= 0.96 and (rails or holes_count >= 120))):
         breadboard_score += 0.30
     if rails:
         breadboard_score += 0.35
-    if holes_count >= 35 and len(columns) >= 8 and rows_count >= 5:
-        breadboard_score += 0.35
-    elif holes_count >= 20 and len(columns) >= 6 and rows_count >= 4:
-        breadboard_score += 0.22
+    if not studio_backdrop or rails:
+        if holes_count >= 35 and len(columns) >= 8 and rows_count >= 5:
+            breadboard_score += 0.35
+        elif holes_count >= 20 and len(columns) >= 6 and rows_count >= 4:
+            breadboard_score += 0.22
 
-    pcb_score, pads, trace_count, silkscreen_hits = _detect_pcb_features(image_bgr, hsv, ocr_texts=ocr_texts)
-
-    # A dense regular 2D hole grid (many rows & columns) without PCB silkscreen designators is a breadboard.
-    strong_hole_grid = holes_count >= 80 and len(columns) >= 10 and rows_count >= 6 and silkscreen_hits < 4
-    if strong_hole_grid and pcb_score < 0.99:
+    # A dense 2D grid of breadboard pin holes without PCB silkscreen designators is a breadboard,
+    # even when warm tungsten light / tan table triggers yellow phenolic color ranges.
+    is_solder_mask_pcb = (
+        pcb_mask_kind in {"green_solder_mask", "blue_solder_mask", "dark_solder_mask"}
+        and (silkscreen_hits >= 2 or studio_backdrop)
+    )
+    strong_hole_grid = (
+        not studio_backdrop
+        and (
+            (holes_count >= 80 and len(columns) >= 10 and rows_count >= 6 and silkscreen_hits < 4)
+            or (holes_count >= 320 and len(columns) >= 8 and silkscreen_hits <= 1 and not is_solder_mask_pcb)
+        )
+    )
+    if strong_hole_grid and (pcb_score < 0.99 or not is_solder_mask_pcb):
         breadboard_score = max(breadboard_score, 0.85)
 
-    if pcb_score >= 0.48 and pcb_score > breadboard_score and not strong_hole_grid:
+    if strong_hole_grid or (breadboard_score >= 0.52 and breadboard_score >= pcb_score and (rails or (holes_count >= 24 and rows_count >= 4))):
+        if breadboard_score >= pcb_score or not is_solder_mask_pcb:
+            return BoardAnalysis(
+                board_type="breadboard",
+                board_subtype="solderless_breadboard",
+                recommended_connection_strategy="breadboard_rails_and_jumpers",
+                confidence=min(1.0, breadboard_score),
+                board_bbox=board_bbox,
+                orientation=orientation,
+                rails=rails,
+                ravine_pos=ravine_pos,
+                column_centers=columns,
+                holes_count=holes_count,
+                rows_count=rows_count,
+                silkscreen_hits=silkscreen_hits,
+            )
+
+    if pcb_score >= 0.48 and pcb_score >= breadboard_score:
+        subtype = pcb_mask_kind or "pcb_single_layer"
         return BoardAnalysis(
             board_type="pcb",
+            board_subtype=subtype,
+            recommended_connection_strategy="pcb_traces_and_pads",
             confidence=min(1.0, pcb_score),
             board_bbox=None,
             pcb_pads=pads,
             pcb_trace_components=trace_count,
+            pcb_mask_kind=pcb_mask_kind,
+            silkscreen_hits=silkscreen_hits,
         )
-    if breadboard_score >= 0.52 and (rails or (holes_count >= 24 and rows_count >= 4)):
-        return BoardAnalysis(
-            board_type="breadboard",
-            confidence=min(1.0, breadboard_score),
-            board_bbox=board_bbox,
-            orientation=orientation,
-            rails=rails,
-            ravine_pos=ravine_pos,
-            column_centers=columns,
-            holes_count=holes_count,
-        )
+
     return BoardAnalysis(
         board_type="unknown",
+        board_subtype="unrecognized",
+        recommended_connection_strategy="generic_wire_fallback",
         confidence=max(breadboard_score, pcb_score),
         board_bbox=board_bbox if white_score > 0.12 else None,
         rails=rails,
         column_centers=columns,
         holes_count=holes_count,
+        rows_count=rows_count,
+        silkscreen_hits=silkscreen_hits,
     )
+
+
+def detect_board_type(image_bgr: np.ndarray, ocr_texts: list[str] | None = None) -> BoardAnalysis:
+    """Explicit Stage 1 entry point: classify board type before selecting connection recognition strategy."""
+    return analyze_board(image_bgr, ocr_texts=ocr_texts)
