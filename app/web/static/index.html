@@ -8,77 +8,105 @@
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <aside class="sidebar left">
-    <h1>AI-Лаборант</h1>
-    <p id="mode" class="mode" hidden></p>
-    <button id="new-session" class="primary">+ Новый диалог</button>
-    <ul id="sessions" class="sessions"></ul>
+  <div id="backdrop" class="backdrop" hidden></div>
+
+  <aside id="sidebar" class="side left">
+    <div class="brand">
+      <!-- Schematic symbol of an LED -->
+      <svg class="mark" viewBox="0 0 40 28" aria-hidden="true">
+        <path d="M2 16H13M24 16H38M24 9V23"/>
+        <path class="fill" d="M13 9L24 16L13 23Z"/>
+        <path d="M19 7L24 2M24 2H21M24 2V5M25 9L30 4M30 4H27M30 4V7"/>
+      </svg>
+      <span>AI-Лаборант</span>
+    </div>
+    <button id="new-session" class="btn wide">Новый диалог</button>
+    <h2 class="side-title">Диалоги</h2>
+    <ul id="sessions" class="index"></ul>
   </aside>
 
   <main class="chat">
-    <div id="messages" class="messages" aria-live="polite"></div>
-    <div id="actions" class="actions"></div>
-    <form id="composer" class="composer">
-      <div id="clarify-hint" class="hint" hidden>Ответьте на уточняющий вопрос — диагностика продолжится.</div>
-      <textarea id="text" rows="3" maxlength="4000"
-        placeholder="Опишите симптом: «светодиод не горит», «стабилизатор греется»…"></textarea>
-      <div class="row">
-        <label class="file">
-          📷 <span id="file-name">Фото платы</span>
-          <input id="image" type="file" accept="image/jpeg,image/png,image/webp">
-        </label>
-        <input id="kit-item" type="text" maxlength="120"
-          placeholder="Деталь из моего набора (необязательно)">
-        <button id="send" type="submit" class="primary">Отправить</button>
+    <header class="head">
+      <button id="open-sidebar" class="icon only-phone" aria-label="Диалоги">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <div class="head-title">
+        <h1 id="chat-title">Новый диалог</h1>
+        <span id="chat-status" class="state" hidden></span>
       </div>
-      <div id="error" class="error" hidden></div>
+      <button id="open-panel" class="btn small panel-toggle">Источники</button>
+    </header>
+    <div class="rails" aria-hidden="true"></div>
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <div id="messages" class="log" aria-live="polite"></div>
+
+    <form id="composer" class="composer">
+      <div id="attachment" class="attachment" hidden>
+        <img id="attachment-thumb" alt="Прикреплённое фото">
+        <span id="attachment-name"></span>
+        <button id="attachment-remove" type="button" class="link">убрать</button>
+      </div>
+      <div id="kit-row" class="kit-row" hidden>
+        <input id="kit-item" type="text" maxlength="120" aria-label="Деталь из набора"
+          placeholder="Деталь из набора">
+      </div>
+      <textarea id="text" rows="2" maxlength="4000" aria-label="Сообщение"
+        placeholder="Опишите проблему"></textarea>
+      <div class="composer-row">
+        <label class="btn">
+          Фото платы
+          <input id="image" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+        </label>
+        <button id="kit-toggle" type="button" class="link">Добавить деталь в набор</button>
+        <button id="send" type="submit" class="btn solid">Отправить</button>
+      </div>
+      <p id="error" class="error" hidden></p>
     </form>
   </main>
 
-  <aside class="sidebar right">
-    <nav class="tabs">
-      <button data-tab="sources" class="active">Источники</button>
-      <button data-tab="memory">Память</button>
+  <aside id="panel" class="side right">
+    <nav class="tabs" role="tablist">
+      <button data-tab="sources" class="active" role="tab">Источники</button>
+      <button data-tab="memory" role="tab">Память</button>
     </nav>
 
     <section id="tab-sources" class="tab">
-      <h2>Источники последнего ответа</h2>
-      <ul id="sources" class="sources"><li class="muted">Пока нет</li></ul>
-      <h2>Поиск по базе даташитов</h2>
-      <p id="rag-stats" class="muted"></p>
-      <form id="rag-form" class="inline">
-        <input id="rag-query" type="search" maxlength="300" placeholder="BC547 распиновка">
-        <button type="submit">Найти</button>
+      <ol id="sources" class="refs-list"></ol>
+      <h2 class="side-title">Поиск по даташитам</h2>
+      <form id="rag-form" class="search">
+        <input id="rag-query" type="search" maxlength="300" placeholder="распиновка BC547">
+        <button type="submit" class="btn">Найти</button>
       </form>
-      <ul id="rag-results" class="sources"></ul>
+      <ol id="rag-results" class="refs-list"></ol>
     </section>
 
     <section id="tab-memory" class="tab" hidden>
-      <h2>Долговременная память</h2>
-      <p class="muted">Хранится в data/memory/user_profile.json. Новые факты из диалога
-        попадают сюда только после подтверждения.</p>
-      <label>Уровень подготовки
-        <input id="skill-level" type="text" maxlength="120" placeholder="beginner">
+      <label class="field">Уровень подготовки
+        <input id="skill-level" type="text" maxlength="120" placeholder="Новичок">
       </label>
-      <label>Единицы измерения
-        <input id="preferred-units" type="text" maxlength="120" placeholder="mA, V, Ohm">
+      <label class="field">Единицы измерения
+        <input id="preferred-units" type="text" maxlength="120" placeholder="мА, В, Ом">
       </label>
-      <h3>Мой набор деталей</h3>
-      <ul id="kit-list" class="items"></ul>
-      <form class="inline add" data-list="available_kit">
-        <input type="text" maxlength="120" placeholder="Добавить деталь"><button>+</button>
+      <h2 class="side-title">Набор деталей</h2>
+      <ul id="kit-list" class="rows"></ul>
+      <form class="search add" data-list="available_kit">
+        <input type="text" maxlength="120" placeholder="Arduino Uno">
+        <button class="btn">Добавить</button>
       </form>
-      <h3>Прошлые ошибки</h3>
-      <ul id="mistakes-list" class="items"></ul>
-      <form class="inline add" data-list="past_mistakes">
-        <input type="text" maxlength="120" placeholder="Добавить запись"><button>+</button>
+      <h2 class="side-title">Прошлые ошибки</h2>
+      <ul id="mistakes-list" class="rows"></ul>
+      <form class="search add" data-list="past_mistakes">
+        <input type="text" maxlength="120" placeholder="Путал анод и катод">
+        <button class="btn">Добавить</button>
       </form>
-      <div class="row">
-        <button id="save-profile" class="primary">Сохранить</button>
-        <button id="clear-profile" class="danger">Очистить память</button>
+      <div class="memory-actions">
+        <button id="save-profile" class="btn solid">Сохранить</button>
+        <button id="clear-profile" class="btn danger">Очистить память</button>
       </div>
-      <p id="profile-status" class="muted"></p>
     </section>
   </aside>
+
+  <p id="toast" class="toast" role="status" hidden></p>
 </body>
 </html>

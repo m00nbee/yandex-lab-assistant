@@ -1,16 +1,41 @@
 "use strict";
-// All server and model text is inserted with textContent: replies, sources and
-// datasheet snippets are untrusted data and must never be parsed as HTML.
+// Replies, sources and datasheet snippets are untrusted data. Everything is built
+// with createElement/textContent; innerHTML is never used.
 
 const $ = (id) => document.getElementById(id);
 let sessionId = null;
 let profile = null;
+let attachedUrl = null;
+
+const STATUS = {
+  done: "диагностика завершена",
+  waiting_clarification: "ждёт вашего ответа",
+  waiting_confirmation: "ждёт подтверждения",
+  blocked: "заблокировано",
+  failed: "ошибка анализа",
+};
+const FLAGS = {
+  waiting_clarification: "Уточняющий вопрос",
+  waiting_confirmation: "Нужно подтверждение",
+  blocked: "Заблокировано проверкой безопасности",
+  failed: "Анализ не завершён",
+};
+const EXAMPLES = [
+  ["Светодиод не горит", "Питание 5 В, резистор 220 Ом, красный светодиод 5 мм."],
+  ["Стабилизатор сильно греется", "AMS1117-3.3 на макетной плате, от него питается Arduino."],
+  ["Транзистор не открывается", "BC547 работает ключом, база через 1 кОм от пина Arduino."],
+];
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = text;
   return node;
+}
+
+function clock(iso) {
+  const date = iso ? new Date(iso) : new Date();
+  return date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
 }
 
 async function api(path, options = {}) {
@@ -28,92 +53,237 @@ function showError(message) {
   $("error").hidden = !message;
 }
 
-const STATUS = {
-  blocked: "Заблокировано проверкой безопасности",
-  failed: "Ошибка анализа",
-  waiting_clarification: "Уточняющий вопрос",
-  waiting_confirmation: "Нужно подтверждение",
-};
+let toastTimer = null;
+function toast(message) {
+  $("toast").textContent = message;
+  $("toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $("toast").hidden = true; }, 2600);
+}
 
-function sourceItem(item) {
-  const li = el("li");
-  const page = item.page ?? item.page_number;
-  const name = item.source ?? item.file;
-  const title = page ? `${name}, стр. ${page}` : name;
-  if (item.url) {
-    const link = el("a", null, title);
-    link.href = item.url;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    li.append(link);
-  } else {
-    li.append(el("strong", null, title));
+// ---- Safe text rendering: paragraphs, "- " lists, **bold**, `code` ----
+
+function renderInline(parent, line) {
+  let last = 0;
+  for (const match of line.matchAll(/(\*\*[^*]+\*\*|`[^`]+`)/g)) {
+    parent.append(line.slice(last, match.index));
+    const token = match[0];
+    parent.append(token.startsWith("**") ? el("strong", null, token.slice(2, -2)) : el("code", null, token.slice(1, -1)));
+    last = match.index + token.length;
   }
-  if (item.kind) li.append(el("span", "badge", item.kind === "rag" ? "RAG" : "веб"));
-  if (item.section) li.append(el("div", "muted", item.section));
-  li.append(el("div", "snippet", item.text));
+  parent.append(line.slice(last));
+}
+
+function renderText(text) {
+  const root = el("div", "text");
+  const bullet = /^\s*[-*•]\s+/;
+  const numbered = /^\s*\d+[.)]\s+/;
+  for (const block of text.trim().split(/\n{2,}/)) {
+    const lines = block.split("\n");
+    if (lines.every((line) => bullet.test(line)) || lines.every((line) => numbered.test(line))) {
+      const list = el(bullet.test(lines[0]) ? "ul" : "ol");
+      for (const line of lines) {
+        const item = el("li");
+        renderInline(item, line.replace(bullet, "").replace(numbered, ""));
+        list.append(item);
+      }
+      root.append(list);
+    } else {
+      const paragraph = el("p");
+      renderInline(paragraph, block);
+      root.append(paragraph);
+    }
+  }
+  return root;
+}
+
+// The Tutor appends a plain "Источники" list; structured sources replace it with footnotes.
+function stripCitationList(text) {
+  return text.replace(/\n*Источники\n+(?:- .*(?:\n|$))+\s*$/, "").trimEnd();
+}
+
+// ---- Sources ----
+
+function pageOf(item) {
+  return item.page ?? item.page_number;
+}
+
+function sourceLink(item) {
+  const name = item.source ?? item.file;
+  if (!item.url) return el("strong", null, name);
+  const link = el("a", null, name);
+  link.href = item.url;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  return link;
+}
+
+function sourceItem(item, number) {
+  const li = el("li");
+  const head = el("div", "ref-head");
+  if (number) head.append(el("span", "num", `[${number}]`));
+  head.append(sourceLink(item));
+  if (pageOf(item)) head.append(el("span", "page", `с. ${pageOf(item)}`));
+  li.append(head);
+  if (item.section) li.append(el("div", "ref-meta", item.section));
+  li.append(el("p", "snippet", item.text));
   return li;
 }
 
-function renderSources(list) {
+function renderSources(list, highlight = -1) {
   const target = $("sources");
   target.replaceChildren();
-  if (!list || !list.length) {
-    target.append(el("li", "muted", "Нет источников для этого ответа"));
-    return;
+  if (!list || !list.length) return;
+  list.forEach((item, index) => {
+    const li = sourceItem(item, index + 1);
+    if (index === highlight) li.classList.add("mark");
+    target.append(li);
+  });
+  if (highlight >= 0) target.children[highlight]?.scrollIntoView({ block: "nearest" });
+}
+
+function footnotes(sources) {
+  const list = el("ol", "refs");
+  sources.forEach((item, index) => {
+    const li = el("li");
+    const open = el("button", null, item.source ?? item.file);
+    open.type = "button";
+    open.title = "Показать фрагмент";
+    open.addEventListener("click", () => {
+      selectTab("sources");
+      renderSources(sources, index);
+      if (window.matchMedia("(max-width: 1180px)").matches) openDrawer("panel");
+    });
+    li.append(open);
+    if (pageOf(item)) li.append(el("span", "page", `с. ${pageOf(item)}`));
+    if (item.url) {
+      const pdf = el("a", null, "открыть PDF");
+      pdf.href = item.url;
+      pdf.target = "_blank";
+      pdf.rel = "noopener noreferrer";
+      li.append(pdf);
+    }
+    list.append(li);
+  });
+  return list;
+}
+
+// ---- Journal ----
+
+function scrollToBottom() {
+  $("messages").scrollTop = $("messages").scrollHeight;
+}
+
+function showStart() {
+  const box = el("section", "start");
+  box.append(el("h2", null, "Что не работает в схеме?"));
+  const items = el("ul", "examples");
+  for (const [title, detail] of EXAMPLES) {
+    const li = el("li");
+    const button = el("button", null, title);
+    button.type = "button";
+    button.append(el("small", null, detail));
+    button.addEventListener("click", () => {
+      $("text").value = `${title}. ${detail}`;
+      autosize();
+      $("text").focus();
+    });
+    li.append(button);
+    items.append(li);
   }
-  list.forEach((item) => target.append(sourceItem(item)));
+  box.append(items);
+  $("messages").append(box);
+}
+
+function entry(role, time) {
+  const article = el("article", `entry ${role}`);
+  const who = el("div", "who");
+  who.append(el("span", "name", role === "user" ? "Вы" : "Лаборант"));
+  const stamp = el("time", null, clock(time));
+  if (time) stamp.dateTime = time;
+  who.append(stamp);
+  const body = el("div", "body");
+  article.append(who, body);
+  return [article, body];
 }
 
 function addMessage(message) {
-  const box = el("div", `message ${message.role}`);
-  if (message.status && STATUS[message.status]) {
-    box.classList.add(message.status);
-    box.append(el("div", "status", STATUS[message.status]));
+  $("messages").querySelector(".start")?.remove();
+  const [article, body] = entry(message.role, message.time);
+  if (message.role === "assistant" && FLAGS[message.status]) {
+    article.classList.add(message.status);
+    body.append(el("p", "flag", FLAGS[message.status]));
   }
-  box.append(el("div", "text", message.text));
+  const sources = message.sources || [];
+  body.append(renderText(sources.length ? stripCitationList(message.text) : message.text));
   if (message.image && message.turn) {
-    const img = el("img", "thumb");
+    const img = el("img", "photo");
     img.alt = "Фото платы";
     img.src = `/api/sessions/${sessionId}/turns/${message.turn}/image`;
-    box.append(img);
+    // A late-loading photo pushes the journal down: keep the latest entry in view.
+    img.addEventListener("load", scrollToBottom, { once: true });
+    body.append(img);
   }
-  if (message.kit_item) box.append(el("div", "muted", `Деталь из набора: ${message.kit_item}`));
-  if (message.sources && message.sources.length) {
-    const button = el("button", "link", `Источники (${message.sources.length})`);
-    button.type = "button";
-    button.addEventListener("click", () => { selectTab("sources"); renderSources(message.sources); });
-    box.append(button);
-    renderSources(message.sources);
+  if (message.kit_item) body.append(el("p", "note", `Деталь для набора: ${message.kit_item}`));
+  if (sources.length) {
+    body.append(footnotes(sources));
+    renderSources(sources);
   }
-  $("messages").append(box);
-  box.scrollIntoView({ block: "end" });
+  $("messages").append(article);
+  scrollToBottom();
 }
 
-function renderState(state) {
-  const actions = $("actions");
-  actions.replaceChildren();
-  for (const action of state.pending) {
-    const card = el("div", `action ${action.kind}`);
-    if (action.kind === "confirm_power_off") {
-      card.append(el("div", "warning", "⚠ Перед проверкой отключите питание схемы."));
-    }
-    const approve = el("button", "primary", action.label);
-    const reject = el("button", null, "Отклонить");
-    approve.addEventListener("click", () => decide(action.id, "approve"));
-    reject.addEventListener("click", () => decide(action.id, "reject"));
-    card.append(approve, reject);
-    actions.append(card);
-  }
-  const clarifying = Boolean(state.question);
-  $("clarify-hint").hidden = !clarifying;
-  $("text").placeholder = clarifying
-    ? "Ваш ответ на уточняющий вопрос…"
-    : "Опишите симптом: «светодиод не горит», «стабилизатор греется»…";
+function showBusy() {
+  $("messages").querySelector(".start")?.remove();
+  const [article, body] = entry("assistant");
+  article.classList.add("pending-entry");
+  const busy = el("p", "busy");
+  busy.append(el("span", "led"),
+    "Анализирую…");
+  body.append(busy);
+  $("messages").append(article);
+  scrollToBottom();
 }
 
-async function decide(actionId, decision) {
+function hideBusy() {
+  $("messages").querySelector(".pending-entry")?.remove();
+}
+
+function actionBox(action) {
+  const box = el("div", `action ${action.kind}`);
+  const power = action.kind === "confirm_power_off";
+  box.append(el("p", null, power
+    ? "Отключите питание схемы и только потом продолжайте проверку."
+    : "Запомнить эту деталь в вашем наборе?"));
+  const buttons = el("div", "buttons");
+  const approve = el("button", power ? "btn power" : "btn solid", action.label);
+  const reject = el("button", "btn", power ? "Не сейчас" : "Не сохранять");
+  approve.type = reject.type = "button";
+  approve.addEventListener("click", () => decide(action.id, "approve", box));
+  reject.addEventListener("click", () => decide(action.id, "reject", box));
+  buttons.append(approve, reject);
+  box.append(buttons);
+  return box;
+}
+
+function renderState(state, title) {
+  document.querySelectorAll(".action").forEach((box) => box.remove());
+  const bodies = $("messages").querySelectorAll(".entry.assistant .body");
+  const last = bodies[bodies.length - 1];
+  if (last) state.pending.forEach((action) => last.append(actionBox(action)));
+  scrollToBottom();
+
+  $("text").placeholder = state.question ? "Ваш ответ" : "Опишите проблему";
+  if (title !== undefined) $("chat-title").textContent = title;
+  const status = $("chat-status");
+  status.replaceChildren();
+  if (STATUS[state.status]) status.append(el("span", `led ${state.status}`), STATUS[state.status]);
+  status.hidden = !STATUS[state.status];
+}
+
+async function decide(actionId, decision, box) {
   showError();
+  box.querySelectorAll("button").forEach((button) => { button.disabled = true; });
   try {
     const result = await api(`/api/sessions/${sessionId}/actions/${actionId}`, {
       method: "POST",
@@ -122,23 +292,26 @@ async function decide(actionId, decision) {
     });
     result.messages.forEach(addMessage);
     renderState(result.state);
-    await loadProfile();
+    await Promise.all([loadProfile(), loadSessions()]);
   } catch (error) {
+    box.querySelectorAll("button").forEach((button) => { button.disabled = false; });
     showError(error.message);
   }
 }
+
+// ---- Sessions ----
 
 async function openSession(id) {
   sessionId = id;
   const data = await api(`/api/sessions/${id}`);
   $("messages").replaceChildren();
   renderSources([]);
-  if (!data.messages.length) {
-    $("messages").append(el("div", "message assistant",
-      "Загрузите фото платы и опишите симптом. Я задам уточняющие вопросы, если что-то не видно."));
-  }
+  showError();
+  if (!data.messages.length) showStart();
   data.messages.forEach(addMessage);
-  renderState(data.state);
+  const first = data.messages.find((message) => message.role === "user");
+  renderState(data.state, first ? first.text : "Новый диалог");
+  closeDrawers();
   await loadSessions();
 }
 
@@ -148,8 +321,9 @@ async function loadSessions() {
   target.replaceChildren();
   for (const item of list) {
     const li = el("li", item.id === sessionId ? "active" : "");
-    const button = el("button", null, item.title);
-    button.title = STATUS[item.status] || item.status;
+    const button = el("button");
+    button.title = STATUS[item.status] || "новый диалог";
+    button.append(el("span", `led ${item.status}`), el("span", "label", item.title));
     button.addEventListener("click", () => openSession(item.id));
     li.append(button);
     target.append(li);
@@ -160,55 +334,85 @@ async function loadSessions() {
 async function newSession() {
   const state = await api("/api/sessions", { method: "POST" });
   await openSession(state.id);
+  $("text").focus();
+}
+
+// ---- Composer ----
+
+function autosize() {
+  const area = $("text");
+  area.style.height = "auto";
+  area.style.height = `${Math.min(area.scrollHeight + 2, 220)}px`;
+}
+
+function clearAttachment() {
+  if (attachedUrl) URL.revokeObjectURL(attachedUrl);
+  attachedUrl = null;
+  $("image").value = "";
+  $("attachment").hidden = true;
+}
+
+function onAttach() {
+  const file = $("image").files[0];
+  if (!file) return clearAttachment();
+  if (attachedUrl) URL.revokeObjectURL(attachedUrl);
+  attachedUrl = URL.createObjectURL(file);
+  $("attachment-thumb").src = attachedUrl;
+  $("attachment-name").textContent = file.name;
+  $("attachment").hidden = false;
 }
 
 async function send(event) {
   event.preventDefault();
   showError();
   const text = $("text").value.trim();
-  if (!text) return showError("Опишите симптом или ответьте на вопрос текстом");
+  if (!text) return showError("Опишите симптом или ответьте на вопрос текстом.");
   const form = new FormData();
   form.append("text", text);
   form.append("kit_item", $("kit-item").value.trim());
   const file = $("image").files[0];
   if (file) form.append("image", file);
   $("send").disabled = true;
-  $("send").textContent = "Анализ…";
+  $("text").disabled = true;
+  showBusy();
   try {
     const result = await api(`/api/sessions/${sessionId}/messages`, { method: "POST", body: form });
+    hideBusy();
     result.messages.forEach(addMessage);
-    renderState(result.state);
+    const untitled = $("chat-title").textContent === "Новый диалог";
+    renderState(result.state, untitled ? text : undefined);
     $("text").value = "";
     $("kit-item").value = "";
-    $("image").value = "";
-    $("file-name").textContent = "Фото платы";
+    $("kit-row").hidden = true;
+    clearAttachment();
+    autosize();
     await loadSessions();
   } catch (error) {
+    hideBusy();
     showError(error.message);
   } finally {
     $("send").disabled = false;
-    $("send").textContent = "Отправить";
+    $("text").disabled = false;
+    $("text").focus();
   }
 }
 
-// ---- Memory panel ----
+// ---- Memory ----
 
 function renderList(targetId, key) {
   const target = $(targetId);
   target.replaceChildren();
   profile[key].forEach((value, index) => {
-    const li = el("li", null);
-    li.append(el("span", null, value));
-    const remove = el("button", "icon", "×");
-    remove.title = "Удалить запись";
+    const li = el("li");
+    const remove = el("button", "remove", "удалить");
+    remove.type = "button";
     remove.addEventListener("click", async () => {
       profile[key].splice(index, 1);
       await saveProfile("Запись удалена");
     });
-    li.append(remove);
+    li.append(el("span", null, value), remove);
     target.append(li);
   });
-  if (!profile[key].length) target.append(el("li", "muted", "Пусто"));
 }
 
 function renderProfile() {
@@ -223,7 +427,7 @@ async function loadProfile() {
   renderProfile();
 }
 
-async function saveProfile(message = "Сохранено") {
+async function saveProfile(message = "Память сохранена") {
   profile.skill_level = $("skill-level").value.trim() || null;
   profile.preferred_units = $("preferred-units").value.trim() || null;
   try {
@@ -232,37 +436,33 @@ async function saveProfile(message = "Сохранено") {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(profile),
     });
-    $("profile-status").textContent = message;
+    toast(message);
   } catch (error) {
-    $("profile-status").textContent = error.message;
+    toast(error.message);
     profile = await api("/api/profile");
   }
   renderProfile();
 }
 
-// ---- Knowledge base ----
-
-async function loadRagStats() {
-  const stats = await api("/api/rag/stats");
-  $("rag-stats").textContent = stats.built
-    ? `В базе ${stats.total_documents} документов, ${stats.total_pages} страниц`
-    : "Индекс не построен: python -m app.rag build";
-}
+// ---- Datasheet search ----
 
 async function ragSearch(event) {
   event.preventDefault();
   const query = $("rag-query").value.trim();
   if (!query) return;
   const target = $("rag-results");
-  target.replaceChildren();
+  target.replaceChildren(el("li", "empty", "Ищу…"));
   try {
     const hits = await api(`/api/rag/search?q=${encodeURIComponent(query)}&top_k=5`);
-    if (!hits.length) target.append(el("li", "muted", "Ничего не найдено"));
+    target.replaceChildren();
+    if (!hits.length) target.append(el("li", "empty", "Ничего не найдено"));
     hits.forEach((hit) => target.append(sourceItem(hit)));
   } catch (error) {
-    target.append(el("li", "error", error.message));
+    target.replaceChildren(el("li", "empty", error.message));
   }
 }
+
+// ---- Layout ----
 
 function selectTab(name) {
   document.querySelectorAll(".tabs button").forEach((button) => {
@@ -271,25 +471,46 @@ function selectTab(name) {
   document.querySelectorAll(".tab").forEach((tab) => { tab.hidden = tab.id !== `tab-${name}`; });
 }
 
+function openDrawer(name) {
+  document.body.classList.add(`${name}-open`);
+  $("backdrop").hidden = false;
+}
+
+function closeDrawers() {
+  document.body.classList.remove("sidebar-open", "panel-open");
+  $("backdrop").hidden = true;
+}
+
 async function init() {
   document.querySelectorAll(".tabs button").forEach((button) => {
     button.addEventListener("click", () => selectTab(button.dataset.tab));
   });
   $("composer").addEventListener("submit", send);
+  $("text").addEventListener("input", autosize);
   $("text").addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) $("composer").requestSubmit();
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      $("composer").requestSubmit();
+    }
   });
-  $("image").addEventListener("change", () => {
-    $("file-name").textContent = $("image").files[0]?.name || "Фото платы";
+  $("image").addEventListener("change", onAttach);
+  $("attachment-remove").addEventListener("click", clearAttachment);
+  $("kit-toggle").addEventListener("click", () => {
+    $("kit-row").hidden = !$("kit-row").hidden;
+    if (!$("kit-row").hidden) $("kit-item").focus();
   });
   $("new-session").addEventListener("click", newSession);
+  $("open-sidebar").addEventListener("click", () => openDrawer("sidebar"));
+  $("open-panel").addEventListener("click", () => openDrawer("panel"));
+  $("backdrop").addEventListener("click", closeDrawers);
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeDrawers(); });
   $("rag-form").addEventListener("submit", ragSearch);
   $("save-profile").addEventListener("click", () => saveProfile());
   $("clear-profile").addEventListener("click", async () => {
     if (!confirm("Удалить всю долговременную память?")) return;
     profile = await api("/api/profile", { method: "DELETE" });
     renderProfile();
-    $("profile-status").textContent = "Память очищена";
+    toast("Память очищена");
   });
   document.querySelectorAll("form.add").forEach((form) => {
     form.addEventListener("submit", async (event) => {
@@ -304,11 +525,11 @@ async function init() {
   });
 
   const config = await api("/api/config");
-  if (config.mode_label) {
-    $("mode").textContent = config.mode_label;
-    $("mode").hidden = false;
+  if (config.notice) {
+    $("notice").textContent = config.notice;
+    $("notice").hidden = false;
   }
-  await Promise.all([loadProfile(), loadRagStats()]);
+  await loadProfile();
   const sessions = await loadSessions();
   if (sessions.length) await openSession(sessions[0].id);
   else await newSession();
