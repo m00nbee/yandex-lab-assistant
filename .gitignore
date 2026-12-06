@@ -8,3 +8,4 @@ data/memory/
 data/rag_index/
 logs/
 evaluation/reports/
+models/*.pt

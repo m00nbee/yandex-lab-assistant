@@ -1,6 +1,6 @@
-"""python -m app.web: local chat with demo Vision/Docs agents plus the real RAG.
+"""python -m app.web: local chat with real CV/OCR Vision + RAG (and demo fallback/Docs fixture).
 
-Replace fixture_vision and fixture_docs with the real adapters once CV and MCP are ready.
+Pass `--vision demo` to use fixture_vision instead of the real CV pipeline.
 """
 
 import argparse
@@ -8,6 +8,9 @@ from pathlib import Path
 
 import uvicorn
 
+from ..agents.vision import vision_agent
+from ..cv.config import load_config
+from ..cv.ocr import ocr_image
 from ..demo import fixture_docs, fixture_vision
 from ..orchestrator import Orchestrator
 from ..rag.evidence import with_rag_evidence
@@ -20,13 +23,26 @@ def main() -> None:
     parser.add_argument("--root", type=Path, default=ROOT, help="Корень data/ и logs/")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--vision", choices=["real", "demo"], default="real")
     args = parser.parse_args()
 
-    orchestrator = Orchestrator(args.root, fixture_vision, with_rag_evidence(fixture_docs))
+    cfg = load_config()
+    if args.vision == "demo":
+        vision = fixture_vision
+        ocr = None
+        mode_label = "Демо: Vision и Docs — тестовые заглушки, RAG — настоящий"
+    else:
+        vision = vision_agent
+        ocr = ocr_image
+        vlm_state = f"VLM ({cfg.vlm_model})" if cfg.has_vlm else "локальный CV (без ключа VLM)"
+        mode_label = f"CV: YOLO+OpenCV+{vlm_state}, OCR и RAG — настоящие; Docs — заглушка"
+
+    orchestrator = Orchestrator(args.root, vision, with_rag_evidence(fixture_docs))
     app = create_app(
         orchestrator,
         docs_dir=args.root / "data/docs",
-        mode_label="Демо: Vision и Docs — тестовые заглушки, RAG — настоящий",
+        ocr=ocr,
+        mode_label=mode_label,
     )
     uvicorn.run(app, host=args.host, port=args.port)
 

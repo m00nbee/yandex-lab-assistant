@@ -54,3 +54,20 @@ PDF лежат в `data/docs/` (что собрать — в [data/docs/README.m
 `python -m evaluation.run` считает Root-cause accuracy, Citation precision, Clarification recall, Injection block rate, а также наличие предупреждения о питании, честное «нет данных», долю ложных блокировок и время. Отчёт пишется в `evaluation/reports/latest.json`. По умолчанию Vision воспроизводит эталонный Netlist, а Docs — базовый (только RAG, без расчёта). Реальных агентов подключают так: `--vision module:factory --docs module:factory`, где `factory(case)` возвращает агента.
 
 `tests/test_prompt_injection.py` проверяет атаки во всех каналах и ложные срабатывания на безобидных вопросах. Найденные пробелы Safety Guard собраны в `KNOWN_GAPS` и `FALSE_POSITIVES` как ожидаемые падения: после доработки фильтра unittest сообщит о неожиданном успехе.
+
+## CV, OCR и VLM (`app/cv/`)
+
+Модуль компьютерного зрения реализует `VisionAgent` в [app/agents/vision.py](app/agents/vision.py) и OCR-адаптер в [app/cv/ocr.py](app/cv/ocr.py):
+
+- **OCR (`rapidocr-onnxruntime`)** извлекает текст со стикеров/маркировок до запуска оркестратора (защита от инъекций в кадре) и помогает считывать маркировку микросхем.
+- **YOLO + OpenCV (`app/cv/detector.py`, `app/cv/board.py`, `app/cv/analyzers.py`)** определяют тип платы (`breadboard` / однослойная `pcb`), шины питания и сетку отверстий макетной платы, цветовые кольца резисторов, полярность электролитических конденсаторов и светодиодов, резкость и перекрытия контактов проводами.
+- **VLM (`app/cv/vlm.py`)** вызывается один раз на фото (Set-of-Mark разметка + JSON от OpenCV + `<user_input>`) для сборки `02_netlist.json` и работает с любым OpenAI-compatible API из `.env` (см. `.env.example`). Без API-ключа используется локальный CV-синтезатор; при ответах на уточнение (`clarify`) без нового фото `previous_netlist.json` обновляется быстро без повторного CV-прогона.
+
+```powershell
+copy .env.example .env           # задайте VLM_API_KEY / VLM_BASE_URL / VLM_MODEL
+python -m app.cv warmup          # предзагрузить веса YOLO-World и OCR
+python -m app.cv inspect photo.jpg --annotated out.jpg
+python -m app.cv gallery evaluation/images/web_samples --out evaluation/reports/cv_examples
+python -m app.cv netlist photo.jpg --text "Светодиод не горит"
+python -m evaluation.run --vision app.agents.vision:eval_factory
+```
