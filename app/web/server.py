@@ -76,7 +76,7 @@ def create_app(
     docs_dir: Path,
     index_dir: Path | None = None,
     ocr: OcrAdapter | None = None,
-    mode_label: str = "",
+    notice: str = "",
 ) -> FastAPI:
     app = FastAPI(title="AI-Лаборант", docs_url=None, redoc_url=None, openapi_url=None)
     files = orchestrator.files
@@ -148,7 +148,7 @@ def create_app(
 
     @app.get("/api/config")
     async def config() -> dict:
-        return {"mode_label": mode_label, "max_image_bytes": MAX_IMAGE_BYTES}
+        return {"notice": notice, "max_image_bytes": MAX_IMAGE_BYTES}
 
     @app.get("/api/sessions")
     async def list_sessions() -> list[dict]:

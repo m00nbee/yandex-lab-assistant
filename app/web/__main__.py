@@ -26,7 +26,7 @@ def main() -> None:
     app = create_app(
         orchestrator,
         docs_dir=args.root / "data/docs",
-        mode_label="Демо: Vision и Docs — тестовые заглушки, RAG — настоящий",
+        notice="Vision и Docs пока недоступны: фото не анализируется, ответы лаборанта тестовые.",
     )
     uvicorn.run(app, host=args.host, port=args.port)
 
