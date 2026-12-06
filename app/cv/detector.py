@@ -7,11 +7,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
+from typing import TYPE_CHECKING, Any
+
 import cv2
 import numpy as np
 
 from .board import BoardAnalysis
 from .config import ROOT, CvConfig, load_config
+
+if TYPE_CHECKING:
+    from .connections import ConnectionAnalysis
 
 os.environ.setdefault("YOLO_CONFIG_DIR", str(ROOT / "logs/ultralytics"))
 
@@ -48,15 +53,18 @@ _LABEL_TO_TYPE = {
     "breadboard": "breadboard",
     "button": "button",
     "switch": "switch",
+    "switch/button": "switch",
     "potentiometer": "potentiometer",
     "buzzer": "buzzer",
     "connector": "connector",
+    "marker": "connector",
     "relay": "relay",
     "inductor": "inductor",
     "fuse": "fuse",
     "transformer": "transformer",
     "display": "display",
     "clock": "clock",
+    "oscillator": "clock",
 }
 
 _PREFIX_BY_TYPE = {
@@ -103,6 +111,29 @@ def _resolve_weights(weights: str) -> Path | None:
     if in_models.is_file():
         return in_models
     return None
+
+
+def get_detector_metadata(config: CvConfig | None = None) -> dict[str, Any]:
+    """Inspect active YOLO weights and report backend/model family (e.g. yolov8 vs yolo26)."""
+    cfg = config or load_config()
+    weights_name = Path(cfg.yolo_weights).name.casefold()
+    resolved = _resolve_weights(cfg.yolo_weights)
+    if "yolo26" in weights_name:
+        family = "yolo26"
+    elif "world" in weights_name:
+        family = "yolo-world"
+    elif "yolov8" in weights_name:
+        family = "yolov8"
+    else:
+        family = "yolo"
+    return {
+        "yolo_enabled": cfg.yolo_enabled,
+        "weights": cfg.yolo_weights,
+        "weights_resolved": str(resolved) if resolved else None,
+        "model_family": family,
+        "confidence_threshold": cfg.yolo_confidence,
+        "imgsz": 640,
+    }
 
 
 def _get_yolo_model(config: CvConfig):
@@ -310,12 +341,16 @@ def detect_components(
     image_bgr: np.ndarray,
     board: BoardAnalysis,
     config: CvConfig | None = None,
+    *,
+    connections: ConnectionAnalysis | None = None,
 ) -> list[Detection]:
-    """Run YOLO detection fused with OpenCV component proposals and assign canonical IDs."""
+    """Stage 3: Detect electronic components separately (YOLO + OpenCV + NMS) using Stage 1/2 context."""
     cfg = config or load_config()
     raw: list[tuple[str, tuple[int, int, int, int], float, str]] = []
     raw.extend(_run_yolo(image_bgr, board, cfg))
     raw.extend(_propose_opencv_components(image_bgr, board))
+
+    wire_boxes = [w.bbox for w in (connections.wires if connections is not None else [])]
 
     # Sort YOLO before OpenCV proposals, then by confidence descending.
     raw.sort(key=lambda item: (item[3] == "yolo", item[2]), reverse=True)
@@ -324,6 +359,14 @@ def detect_components(
     kept: list[tuple[str, tuple[int, int, int, int], float, str]] = []
     for cand in raw:
         ctype, bbox, _, src = cand
+        if connections is not None and ctype == "wire":
+            continue
+        if src == "opencv" and wire_boxes:
+            if any(
+                (lambda iou, cont: iou >= 0.55 or cont >= 0.72)(*_iou_and_containment(bbox, wbox))
+                for wbox in wire_boxes
+            ):
+                continue
         if src == "opencv" and ctype in {"led", "transistor", "electrolytic_capacitor"}:
             if any(_iou_and_containment(bbox, rbox)[1] > 0.50 for rbox in all_resistors):
                 continue

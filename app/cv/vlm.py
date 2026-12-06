@@ -16,8 +16,11 @@ from .config import CvConfig
 _SYSTEM_PROMPT = """Ты — эксперт по анализу электронных схем (Vision & Topology Agent).
 Тебе передаются:
 1) исходное фото платы,
-2) размеченное фото (Set-of-Mark с ID от YOLO/OpenCV и сеткой макетной платы),
-3) JSON с результатами локального CV (тип платы, координаты пинов, номиналы резисторов, полярность, окклюзии),
+2) размеченное фото (Set-of-Mark с ID от YOLO/OpenCV, сеткой макетной платы или медными дорожками PCB и проводами),
+3) JSON с результатами поэтапного CV:
+   - Stage 1 (`board`): вид платы (`breadboard` | `pcb` | `unknown`), подтип и геометрия (шины, колонки или контактные площадки PCB),
+   - Stage 2 (`connection_strategy`, `wires`, `traces`, `pcb_nets`): выбранный способ распознавания связей и найденные перемычки / дорожки,
+   - Stage 3 (`components`, `occlusions`): распознанные электронные объекты, их параметры, привязка выводов к узлам и перекрытия,
 4) безопасный контекст пользователя в тегах <user_input> и <image_ocr>.
 
 Правила:
@@ -365,13 +368,36 @@ def build_offline_netlist(
         else:
             components.append(Component(id=cid, type=ctype, pins=["1", "2"]))
 
-    # Map detected breadboard pin nodes into candidate nets without duplicating pins.
+    # Map detected breadboard/PCB node bindings and merge nodes bridged by Stage 2 jumper wires.
+    wire_parent: dict[str, str] = {}
+
+    def _find(node: str) -> str:
+        cur = node
+        while wire_parent.get(cur, cur) != cur:
+            cur = wire_parent[cur]
+        return cur
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra == rb:
+            return
+        # Prefer explicit power rail names as canonical net roots.
+        if rb in {"RAIL_VCC", "RAIL_GND"} and ra not in {"RAIL_VCC", "RAIL_GND"}:
+            ra, rb = rb, ra
+        wire_parent[rb] = ra
+
+    for w_seg in (cv_summary.get("wires") or []):
+        sn = w_seg.get("start_node")
+        en = w_seg.get("end_node")
+        if sn and en and {_find(sn), _find(en)} != {"RAIL_VCC", "RAIL_GND"}:
+            _union(sn, en)
+
     node_pins: dict[str, list[str]] = {}
     used_pins: set[str] = set()
     v1_comp = next((c for c in components if c.type == "dc_source"), None)
     if v1_comp is not None:
-        node_pins.setdefault("RAIL_VCC", []).append(f"{v1_comp.id}.+")
-        node_pins.setdefault("RAIL_GND", []).append(f"{v1_comp.id}.-")
+        node_pins.setdefault(_find("RAIL_VCC"), []).append(f"{v1_comp.id}.+")
+        node_pins.setdefault(_find("RAIL_GND"), []).append(f"{v1_comp.id}.-")
         used_pins.update({f"{v1_comp.id}.+", f"{v1_comp.id}.-"})
 
     for item in detected_items:
@@ -384,7 +410,7 @@ def build_offline_netlist(
             full_pin = f"{cid}.{pin_name}"
             if node and full_pin not in used_pins:
                 used_pins.add(full_pin)
-                node_pins.setdefault(node, []).append(full_pin)
+                node_pins.setdefault(_find(node), []).append(full_pin)
 
     for node_id, pins in node_pins.items():
         if pins:

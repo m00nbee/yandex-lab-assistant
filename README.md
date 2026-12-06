@@ -57,17 +57,45 @@ PDF лежат в `data/docs/` (что собрать — в [data/docs/README.m
 
 ## CV, OCR и VLM (`app/cv/`)
 
-Модуль компьютерного зрения реализует `VisionAgent` в [app/agents/vision.py](app/agents/vision.py) и OCR-адаптер в [app/cv/ocr.py](app/cv/ocr.py):
+Модуль компьютерного зрения реализует поэтапный пайплайн (`Stage 1: вид платы -> Stage 2: стратегия связей/проводов -> Stage 3: распознавание компонентов`) и `VisionAgent` в [app/agents/vision.py](app/agents/vision.py):
 
-- **OCR (`rapidocr-onnxruntime`)** извлекает текст со стикеров/маркировок до запуска оркестратора (защита от инъекций в кадре) и помогает считывать маркировку микросхем.
-- **YOLO + OpenCV (`app/cv/detector.py`, `app/cv/board.py`, `app/cv/analyzers.py`)** определяют тип платы (`breadboard` / однослойная `pcb`), шины питания и сетку отверстий макетной платы, цветовые кольца резисторов, полярность электролитических конденсаторов и светодиодов, резкость и перекрытия контактов проводами.
-- **VLM (`app/cv/vlm.py`)** вызывается один раз на фото (Set-of-Mark разметка + JSON от OpenCV + `<user_input>`) для сборки `02_netlist.json` и работает с любым OpenAI-compatible API из `.env` (см. `.env.example`). Без API-ключа используется локальный CV-синтезатор; при ответах на уточнение (`clarify`) без нового фото `previous_netlist.json` обновляется быстро без повторного CV-прогона.
+- **OCR (`rapidocr-onnxruntime`, [app/cv/ocr.py](app/cv/ocr.py))** извлекает текст со стикеров/маркировок до запуска оркестратора (защита от инъекций в кадре) и считывает маркировку микросхем/шелкографию.
+- **Stage 1 — Вид платы ([app/cv/board.py](app/cv/board.py)):** классифицирует `breadboard` / однослойная `pcb` / `unknown`, подтип и геометрию (шины питания, сетка отверстий, контактные площадки PCB).
+- **Stage 2 — Связи и провода ([app/cv/connections.py](app/cv/connections.py)):** по `board_type` выбирает стратегию (`breadboard_rails_and_jumpers`, `pcb_traces_and_pads` с графом дорожек `TRACE_*` или `generic_wire_fallback`).
+- **Stage 3 — Объекты и параметры ([app/cv/detector.py](app/cv/detector.py), [app/cv/analyzers.py](app/cv/analyzers.py)):** детекция `YOLO` (локальные веса [models/pcb-yolov8s-detection.pt](models/pcb-yolov8s-detection.pt), совместимо с `YOLO26`) + OpenCV-кандидаты + NMS, декодер цветовых колец резисторов, полярность LED/конденсаторов, резкость и перекрытия проводов (`occlusions`).
+- **VLM ([app/cv/vlm.py](app/cv/vlm.py))** вызывается один раз на фото (оригинал + Set-of-Mark разметка + JSON этапов + `<user_input>`) для сборки `02_netlist.json` через любой OpenAI-compatible API из `.env` (см. `.env.example`). Без API-ключа работает детерминированный `build_offline_netlist`; ответы на уточнение (`clarify`) без нового фото быстро патчат `previous_netlist.json`.
+
+### Все команды запуска модулей, отчётов и тестов
 
 ```powershell
+# 1. Настройка VLM (по желанию) и проверка OCR/YOLO
 copy .env.example .env           # задайте VLM_API_KEY / VLM_BASE_URL / VLM_MODEL
-python -m app.cv warmup          # предзагрузить веса YOLO-World и OCR
-python -m app.cv inspect photo.jpg --annotated out.jpg
+python -m app.cv warmup          # проверка и прогрев локальных весов YOLO и OCR
+
+# 2. Разбор одного фото (JSON всех 3 этапов + Set-of-Mark картинка)
+python -m app.cv inspect evaluation/images/web_samples/01_breadboard_leds.jpg --annotated out_annotated.jpg
+python -m app.cv netlist evaluation/images/web_samples/01_breadboard_leds.jpg --text "Светодиод не горит"
+python -m app.cv ocr evaluation/images/web_samples/06_pcb_silkscreen_ics.jpg
+
+# 3. Визуальный отчёт YOLO vs CV по папке реальных фото (SUMMARY.md + *_yolo_vs_cv.jpg)
 python -m app.cv gallery evaluation/images/web_samples --out evaluation/reports/cv_examples
-python -m app.cv netlist photo.jpg --text "Светодиод не горит"
+python -m app.cv gallery evaluation/images/web_samples_extended --out evaluation/reports/cv_extended
+
+# 4. Сравнение нескольких весов YOLO на реальных фото (автоматически ищет models/*.pt или берёт --weights)
+python -m app.cv compare evaluation/images/web_samples --out evaluation/reports/yolo_compare
+python -m app.cv compare evaluation/images/web_samples --out evaluation/reports/yolo_compare --weights models/pcb-yolov8s-detection.pt path/to/yolo26.pt --imgsz 640
+
+# 5. Юнит-тесты (реальные фото-тесты автоматически сохраняют панели и TEST_RESULTS.md в evaluation/reports/cv_examples/)
+python -m unittest tests.test_yolo_and_cv_examples -v   # CV & YOLO на 16 реальных фото (с выводом таблицы в консоль)
+python -m unittest discover -s tests -v                  # весь проект; отключить дамп картинок: $env:CV_TEST_DUMP_DIR="off"
+
+# 6. Веб-интерфейс, RAG и Golden Dataset
+python -m app.rag build                                  # сборка BM25/векторного индекса по PDF
+python -m app.rag stats                                  # статистика индекса
+python -m app.web --vision real                          # веб-чат с настоящим CV/OCR и RAG (http://127.0.0.1:8000)
+python -m app.web --vision demo                          # веб-чат на заглушках
+python -m app.demo                                       # CLI-прогон оркестратора на фикстурах
 python -m evaluation.run --vision app.agents.vision:eval_factory
 ```
+
+> Примечание: каталог `evaluation/reports/` добавлен в `.gitignore`, поэтому визуальные панели (`*_yolo_vs_cv.jpg`, `*_compare.jpg`), `SUMMARY.md`, `TEST_RESULTS.md` и `YOLO_COMPARISON.md` создаются локально при прогоне CLI/тестов и не попадают в git.

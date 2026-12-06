@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .config import load_config
 from .detector import _get_yolo_model
-from .gallery import build_gallery
+from .gallery import build_gallery, compare_yolo_models
 from .ocr import extract_text_sync
 from .pipeline import build_netlist_from_image, run_cv_stage
 
@@ -37,6 +37,13 @@ def main() -> None:
     p_gal.add_argument("input_dir", type=Path)
     p_gal.add_argument("--out", type=Path, required=True, help="Папка для сохранения аннотированных фото и SUMMARY.md")
 
+    p_cmp = sub.add_parser("compare", help="Сравнить несколько весов YOLO на реальных фото с таблицей и картинками")
+    p_cmp.add_argument("input", type=Path, help="Фото или папка с фото")
+    p_cmp.add_argument("--out", type=Path, required=True, help="Папка для YOLO_COMPARISON.md и визуальных панелей")
+    p_cmp.add_argument("--weights", nargs="*", type=Path, help="Пути к .pt файлам (по умолчанию все models/*.pt)")
+    p_cmp.add_argument("--imgsz", type=int, default=640)
+    p_cmp.add_argument("--conf", type=float, default=0.22)
+
     sub.add_parser("warmup", help="Предзагрузить локальные веса YOLO и OCR")
 
     args = parser.parse_args()
@@ -58,6 +65,17 @@ def main() -> None:
     elif args.command == "gallery":
         reports = build_gallery(args.input_dir, args.out, cfg)
         print(json.dumps({"images": len(reports), "summary": str(args.out / "SUMMARY.md")}, ensure_ascii=False, indent=2))
+    elif args.command == "compare":
+        cmp = compare_yolo_models(
+            args.input,
+            args.out,
+            weights_paths=args.weights,
+            imgsz=args.imgsz,
+            conf=args.conf,
+            cfg=cfg,
+        )
+        print((args.out / "YOLO_COMPARISON.md").read_text(encoding="utf-8"))
+        print(json.dumps({"images": cmp["images"], "report": str(args.out / "YOLO_COMPARISON.md")}, ensure_ascii=False, indent=2))
     elif args.command == "warmup":
         from .ocr import _get_ocr_engine
 

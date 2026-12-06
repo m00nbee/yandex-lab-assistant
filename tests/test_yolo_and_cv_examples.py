@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -21,11 +22,12 @@ from app.cv.annotate import render_yolo_vs_cv_panel
 from app.cv.board import analyze_board
 from app.cv.config import DEFAULT_LOCAL_WEIGHTS, ROOT, CvConfig, load_config
 from app.cv.detector import detect_components
-from app.cv.gallery import build_gallery, inspect_single_image
+from app.cv.gallery import IMAGE_EXTS, build_gallery, compare_yolo_models, format_cv_overview_table, inspect_single_image
 from app.cv.ocr import extract_text_blocks, read_image_bgr
 from app.cv.vlm import build_offline_netlist
 
 SAMPLES_DIR = ROOT / "evaluation" / "images" / "web_samples"
+EXTENDED_SAMPLES_DIR = ROOT / "evaluation" / "images" / "web_samples_extended"
 
 BAND_BGR = {
     "black": (18, 18, 18),
@@ -209,7 +211,41 @@ class RealYoloAndCvLocalizationTest(unittest.TestCase):
     def setUpClass(cls):
         cls.cfg = load_config()
         cls.reports: dict[str, dict] = {}
-        cls.out_dir = Path(os.environ.get("CV_TEST_DUMP_DIR", "")) if os.environ.get("CV_TEST_DUMP_DIR") else None
+        raw_dump = os.environ.get("CV_TEST_DUMP_DIR")
+        if raw_dump is None:
+            cls.out_dir: Path | None = ROOT / "evaluation" / "reports" / "cv_examples"
+        elif raw_dump.strip().casefold() in {"", "0", "off", "false", "none"}:
+            cls.out_dir = None
+        else:
+            cls.out_dir = Path(raw_dump)
+
+    @classmethod
+    def tearDownClass(cls):
+        if not cls.reports:
+            return
+        ordered = [cls.reports[k] for k in sorted(cls.reports)]
+        table = format_cv_overview_table(ordered)
+        print("\n[CV REAL-IMAGE TEST SUMMARY]")
+        print(table)
+        if cls.out_dir is not None:
+            cls.out_dir.mkdir(parents=True, exist_ok=True)
+            lines = [
+                "# Unit Test Real-Image CV & YOLO Results",
+                "",
+                table,
+                "",
+                "## Visual Comparison Panels",
+                "",
+            ]
+            for rep in ordered:
+                stem = Path(rep["file"]).stem
+                lines.append(f"- `{rep['file']}` -> `{stem}_yolo_vs_cv.jpg`, `{stem}_annotated.jpg`, `{stem}_detections.json`")
+            (cls.out_dir / "TEST_RESULTS.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            (cls.out_dir / "test_results.json").write_text(
+                json.dumps(ordered, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            print(f"Saved real-image annotated panels & tables to: {cls.out_dir}")
 
     def _inspect(self, filename: str) -> dict:
         if filename in self.reports:
@@ -223,6 +259,10 @@ class RealYoloAndCvLocalizationTest(unittest.TestCase):
             self.out_dir.mkdir(parents=True, exist_ok=True)
             (self.out_dir / f"{path.stem}_annotated.jpg").write_bytes(ann)
             (self.out_dir / f"{path.stem}_yolo_vs_cv.jpg").write_bytes(panel)
+            (self.out_dir / f"{path.stem}_detections.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
         return report
 
     def test_real_breadboard_leds_yolo_and_grid_localization(self):
@@ -377,20 +417,106 @@ class RealYoloAndCvLocalizationTest(unittest.TestCase):
         self.assertIn("Q4", ocr_texts)
 
     def test_offline_netlist_contract_holds_across_all_real_samples(self):
+        expected_boards = {
+            "01_breadboard_leds.jpg": "breadboard",
+            "02_resistors_macro.jpg": "unknown",
+            "03_breadboard_opamps.jpg": "breadboard",
+            "06_pcb_silkscreen_ics.jpg": "pcb",
+            "07_pcb_tracks_cap.jpg": "pcb",
+            "12_breadboard_555_7490_rails.jpg": "breadboard",
+            "15_green_pcb_modem.jpg": "pcb",
+            "16_macro_cap_transistors_green_pcb.jpg": "pcb",
+        }
         for img_path in sorted(SAMPLES_DIR.glob("*.jpg")):
             with self.subTest(image=img_path.name):
                 rep = self._inspect(img_path.name)
+                if img_path.name in expected_boards:
+                    self.assertEqual(rep["board"]["board_type"], expected_boards[img_path.name])
+                self.assertEqual([s["stage"] for s in rep["stages"]], [1, 2, 3])
                 # Build offline Netlist from the combined detections and verify strict schema validity
                 summary = {
                     "board": rep["board"],
+                    "connection_strategy": rep["connection_strategy"],
                     "components": rep["yolo_detections"] + rep["opencv_detections"],
                     "wires": rep["wires"],
+                    "traces": rep["traces"],
+                    "pcb_nets": rep["pcb_nets"],
                     "occlusions": rep["occlusions"],
                     "ocr_markings": [b["text"] for b in rep["ocr_blocks"]],
                 }
                 nl = build_offline_netlist(summary, "", threshold=self.cfg.clarify_confidence)
                 self.assertIn(nl.board_type, {"breadboard", "pcb", "unknown"})
                 self.assertTrue(len(nl.components) > 0)
+
+    def test_real_yolo_compare_writes_visual_and_json_report(self):
+        out_dir = (self.out_dir / "yolo_compare") if self.out_dir is not None else (ROOT / "evaluation" / "reports" / "yolo_compare")
+        weights = sorted((ROOT / "models").glob("*.pt")) or [DEFAULT_LOCAL_WEIGHTS]
+        with tempfile.TemporaryDirectory() as tmp:
+            sample_dir = Path(tmp)
+            for name in ("01_breadboard_leds.jpg", "06_pcb_silkscreen_ics.jpg"):
+                src = SAMPLES_DIR / name
+                if src.is_file():
+                    (sample_dir / name).write_bytes(src.read_bytes())
+            cmp = compare_yolo_models(sample_dir, out_dir, weights_paths=weights, cfg=self.cfg)
+        self.assertEqual(cmp["images"], 2)
+        self.assertTrue((out_dir / "YOLO_COMPARISON.md").is_file())
+        self.assertTrue((out_dir / "yolo_comparison.json").is_file())
+        self.assertEqual(len(cmp["compare_panels"]), 2)
+        for panel_name in cmp["compare_panels"]:
+            self.assertTrue((out_dir / panel_name).is_file())
+
+    def test_extended_samples_all_readable_and_key_categories_pass(self):
+        if not EXTENDED_SAMPLES_DIR.is_dir():
+            self.skipTest(f"Missing extended sample folder: {EXTENDED_SAMPLES_DIR}")
+        all_files = sorted(p for p in EXTENDED_SAMPLES_DIR.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
+        self.assertGreaterEqual(len(all_files), 35)
+        for img_path in all_files:
+            bgr = read_image_bgr(img_path)
+            self.assertGreater(bgr.shape[0], 100, msg=img_path.name)
+            self.assertGreater(bgr.shape[1], 100, msg=img_path.name)
+
+        rep_names = [
+            "01_bb_adafruit_arduino_led.jpg",
+            "12_stripboard_am_receiver_copper_side.jpg",
+            "20_pcb_phenolic_top_components.jpg",
+            "25_dev_esp32_sh1106_oled_breadboard.jpg",
+            "36_err_failed_washing_machine_psu.jpg",
+        ]
+        ext_out = (self.out_dir / "extended") if self.out_dir is not None else None
+        ext_reports: list[dict] = []
+        for name in rep_names:
+            path = EXTENDED_SAMPLES_DIR / name
+            if not path.is_file():
+                continue
+            with self.subTest(extended_sample=name):
+                rep, ann, panel = inspect_single_image(path, self.cfg)
+                ext_reports.append(rep)
+                if ext_out is not None:
+                    ext_out.mkdir(parents=True, exist_ok=True)
+                    (ext_out / f"{path.stem}_annotated.jpg").write_bytes(ann)
+                    (ext_out / f"{path.stem}_yolo_vs_cv.jpg").write_bytes(panel)
+                    (ext_out / f"{path.stem}_detections.json").write_text(
+                        json.dumps(rep, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                summary = {
+                    "board": rep["board"],
+                    "connection_strategy": rep["connection_strategy"],
+                    "components": rep["yolo_detections"] + rep["opencv_detections"],
+                    "wires": rep["wires"],
+                    "traces": rep["traces"],
+                    "pcb_nets": rep["pcb_nets"],
+                    "occlusions": rep["occlusions"],
+                    "ocr_markings": [b["text"] for b in rep["ocr_blocks"]],
+                }
+                nl = build_offline_netlist(summary, "", threshold=self.cfg.clarify_confidence)
+                self.assertIn(nl.board_type, {"breadboard", "pcb", "unknown"})
+                self.assertEqual([s["stage"] for s in rep["stages"]], [1, 2, 3])
+        if ext_out is not None and ext_reports:
+            (ext_out / "EXTENDED_TEST_RESULTS.md").write_text(
+                "# Extended Category Spot-Check Results\n\n" + format_cv_overview_table(ext_reports) + "\n",
+                encoding="utf-8",
+            )
 
 
 if __name__ == "__main__":

@@ -9,6 +9,15 @@ import cv2
 import numpy as np
 
 from .board import BoardAnalysis
+from .connections import (
+    ConnectionAnalysis,
+    OcclusionEvent,
+    PcbNetCluster,
+    TraceSegment,
+    WireSegment,
+    recognize_connections,
+    reconcile_components_and_connections,
+)
 from .ocr import OcrBlock
 
 # Standard IEC 60062 color band digits and multipliers
@@ -57,24 +66,6 @@ class PolarityAnalysis:
     confidence: float
     method: str
     issue: str | None = None
-
-
-@dataclass(frozen=True)
-class WireSegment:
-    color: str
-    start: tuple[int, int]
-    end: tuple[int, int]
-    start_node: str | None
-    end_node: str | None
-    bbox: tuple[int, int, int, int]
-
-
-@dataclass(frozen=True)
-class OcclusionEvent:
-    component_id: str
-    wire_color: str
-    overlap_bbox: tuple[int, int, int, int]
-    reason: str
 
 
 def assess_sharpness(crop_bgr: np.ndarray) -> tuple[float, float]:
@@ -421,124 +412,11 @@ def analyze_transistor_to92(crop_bgr: np.ndarray, ocr_blocks: list[OcrBlock], bb
     }
 
 
-_WIRE_COLOR_RANGES: dict[str, list[tuple[tuple[int, int, int], tuple[int, int, int]]]] = {
-    "red": [((0, 95, 70), (10, 255, 255)), ((168, 95, 70), (180, 255, 255))],
-    "orange": [((11, 105, 85), (22, 255, 255))],
-    "yellow": [((23, 95, 95), (36, 255, 255))],
-    "green": [((38, 75, 60), (85, 255, 255))],
-    "blue": [((95, 85, 65), (132, 255, 255))],
-    "black": [((0, 0, 0), (180, 75, 58))],
-}
-
-
 def detect_wires_and_occlusions(
     image_bgr: np.ndarray,
     components: list[dict],
     board: BoardAnalysis,
 ) -> tuple[list[WireSegment], list[OcclusionEvent]]:
-    """Trace jumper wire contours and detect wires passing over component pin zones."""
-    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
-    h, w = hsv.shape[:2]
-
-    # Mask out board power-rail stripes; component bodies are filtered post-contour so crossing wires stay whole.
-    suppress = np.zeros((h, w), dtype=np.uint8)
-    for rail in board.rails:
-        rx1, ry1, rx2, ry2 = rail.bbox
-        cv2.rectangle(suppress, (max(0, rx1 - 4), max(0, ry1 - 4)), (min(w, rx2 + 4), min(h, ry2 + 4)), 255, -1)
-
-    comp_boxes = [
-        tuple(comp["bbox"])
-        for comp in components
-        if comp.get("type") not in {"wire", "breadboard"}
-    ]
-
-    wires: list[WireSegment] = []
-    wire_masks: list[tuple[str, np.ndarray]] = []
-    min_wire_len = max(45, int(min(h, w) * 0.09))
-
-    for color, ranges in _WIRE_COLOR_RANGES.items():
-        if color == "black" and board.board_type in {"pcb", "unknown"}:
-            continue
-        if board.board_type == "pcb" and color in {"yellow", "orange", "green"}:
-            # Avoid mistaking PCB solder mask / phenolic substrate for jumper wires.
-            continue
-        mask = np.zeros((h, w), dtype=np.uint8)
-        for lo, hi in ranges:
-            mask = cv2.bitwise_or(mask, cv2.inRange(hsv, np.array(lo), np.array(hi)))
-        mask[suppress > 0] = 0
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        color_wire_mask = np.zeros((h, w), dtype=np.uint8)
-        for cnt in contours:
-            bx, by, bw, bh = cv2.boundingRect(cnt)
-            span = float(np.hypot(bw, bh))
-            area = cv2.contourArea(cnt)
-            # Wires are thin elongated curves (exclude giant board-sized regions).
-            min_len = min_wire_len * (1.3 if color == "black" else 1.0)
-            if span < min_len or area < 90 or area > (h * w * 0.08):
-                continue
-            elongation = max(bw, bh) / float(max(1, min(bw, bh)))
-            min_elong = 4.0 if color == "black" else 2.6
-            if elongation < min_elong and area / float(max(1, bw * bh)) > 0.45:
-                continue
-            # Skip features sitting predominantly inside one component body (e.g. resistor bands, LED domes).
-            box_area = max(1, bw * bh)
-            inside_component = False
-            for cx1, cy1, cx2, cy2 in comp_boxes:
-                ix1, iy1 = max(bx, cx1), max(by, cy1)
-                ix2, iy2 = min(bx + bw, cx2), min(by + bh, cy2)
-                if ix2 > ix1 and iy2 > iy1:
-                    if ((ix2 - ix1) * (iy2 - iy1)) / float(box_area) >= 0.72:
-                        inside_component = True
-                        break
-            if inside_component:
-                continue
-            pts = cnt.reshape(-1, 2)
-            # Approximate endpoints as farthest pair along principal direction.
-            mean = pts.mean(axis=0)
-            centered = pts - mean
-            _, _, vt = np.linalg.svd(centered, full_matrices=False)
-            proj = centered @ vt[0]
-            p_start = tuple(int(v) for v in pts[int(np.argmin(proj))])
-            p_end = tuple(int(v) for v in pts[int(np.argmax(proj))])
-            wires.append(WireSegment(
-                color=color,
-                start=p_start,
-                end=p_end,
-                start_node=board.map_point_to_node(*p_start),
-                end_node=board.map_point_to_node(*p_end),
-                bbox=(bx, by, bx + bw, by + bh),
-            ))
-            cv2.drawContours(color_wire_mask, [cnt], -1, 255, -1)
-        if cv2.countNonZero(color_wire_mask) > 0:
-            wire_masks.append((color, color_wire_mask))
-
-    occlusions: list[OcclusionEvent] = []
-    for comp in components:
-        ctype = comp.get("type", "")
-        if ctype in {"wire", "breadboard", "dc_source"}:
-            continue
-        x1, y1, x2, y2 = comp["bbox"]
-        pad = max(6, int(min(x2 - x1, y2 - y1) * 0.25))
-        px1, py1 = max(0, x1 - pad), max(0, y1 - pad)
-        px2, py2 = min(w, x2 + pad), min(h, y2 + pad)
-        comp_area = max(1, (px2 - px1) * (py2 - py1))
-        pin_y1 = py1 + int((py2 - py1) * 0.45)
-        pin_area = max(1, (px2 - px1) * max(1, py2 - pin_y1))
-        for color, wmask in wire_masks:
-            roi = wmask[py1:py2, px1:px2]
-            pin_roi = wmask[pin_y1:py2, px1:px2]
-            overlap = cv2.countNonZero(roi) / float(comp_area)
-            pin_overlap = cv2.countNonZero(pin_roi) / float(pin_area)
-            if overlap >= 0.06 or pin_overlap >= 0.08:
-                occlusions.append(OcclusionEvent(
-                    component_id=comp["id"],
-                    wire_color=color,
-                    overlap_bbox=(px1, py1, px2, py2),
-                    reason=f"{color} wire overlaps pin/body zone of {comp['id']}",
-                ))
-
-    return wires, occlusions
+    """Backward-compatible wrapper delegating to Stage 2 connection strategies and occlusion binding."""
+    connections = recognize_connections(image_bgr, board)
+    return reconcile_components_and_connections(components, board, connections, image_bgr.shape[:2])
