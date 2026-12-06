@@ -28,6 +28,7 @@ from .connections import (
 from .detector import Detection, detect_components, get_detector_metadata
 from .ocr import OcrBlock, extract_ic_markings, extract_text_blocks, read_image_bgr
 from .vlm import (
+    VlmResponseTimeout,
     build_offline_netlist,
     patch_netlist_deterministic,
     patch_netlist_with_llm,
@@ -35,6 +36,7 @@ from .vlm import (
 )
 
 IMAGE_NAMES = ("image.jpg", "image.png", "image.webp")
+VLM_RETRY_QUESTION = "Q_VLM_RETRY"
 
 
 def find_turn_image(turn: Path) -> Path | None:
@@ -289,14 +291,24 @@ async def build_netlist_from_image(
     )
     ocr_context = safe_ocr_text.strip() or "\n".join(cv_summary.get("ocr_markings") or [])
     if cfg.has_vlm:
-        return await synthesize_netlist_vlm(
-            cfg,
-            original_jpeg=original_jpeg,
-            annotated_jpeg=annotated_jpeg,
-            cv_summary=cv_summary,
-            user_text=user_text,
-            safe_ocr_text=ocr_context,
-        )
+        try:
+            return await synthesize_netlist_vlm(
+                cfg,
+                original_jpeg=original_jpeg,
+                annotated_jpeg=annotated_jpeg,
+                cv_summary=cv_summary,
+                user_text=user_text,
+                safe_ocr_text=ocr_context,
+            )
+        except VlmResponseTimeout:
+            return Netlist(
+                board_type="unknown", components=[], nets=[],
+                ambiguities=[Ambiguity(
+                    id=VLM_RETRY_QUESTION, kind="image", target="board", blocking=True,
+                    question="Облачная модель не успела проверить соединения. "
+                    "Прикрепите фото заново, чтобы повторить проверку.",
+                )],
+            )
     return build_offline_netlist(cv_summary, user_text, threshold=cfg.clarify_confidence)
 
 
@@ -309,9 +321,19 @@ async def analyze_turn(turn: Path, config: CvConfig | None = None) -> Netlist:
 
     if event.kind == "clarify" and prev_path.is_file() and image_path is None:
         previous = Netlist.model_validate_json(prev_path.read_bytes())
+        if any(question.id == VLM_RETRY_QUESTION for question in previous.ambiguities):
+            write_model(turn / "02_netlist.json", previous)
+            return previous
         netlist, resolved = patch_netlist_deterministic(previous, event.text, target=event.target)
         if not resolved and cfg.has_vlm:
-            netlist = await patch_netlist_with_llm(cfg, previous, event.text, target=event.target)
+            try:
+                netlist = await patch_netlist_with_llm(cfg, previous, event.text, target=event.target)
+            except VlmResponseTimeout:
+                netlist = previous.model_copy(deep=True)
+                for question in netlist.ambiguities:
+                    if question.id == event.target:
+                        prefix = "Облачная модель не успела обработать уточнение. "
+                        question.question = prefix + question.question.removeprefix(prefix)
         elif not resolved:
             # Drop blocking flag only if answered meaningfully? Keep blocking if still unclear.
             pass

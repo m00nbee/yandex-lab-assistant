@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
+from time import monotonic
 from typing import Any
 
 import httpx
@@ -437,11 +439,18 @@ def build_offline_netlist(
     return apply_confidence_gate(base, cv_summary, user_text, threshold=threshold)
 
 
+class VlmError(RuntimeError):
+    """VLM failure with a safe message and no upstream payload."""
+
+
+class VlmResponseTimeout(TimeoutError):
+    """The cloud request exhausted its own deadline."""
+
+
 def _post_chat_completion(
     config: CvConfig,
     messages: list[dict[str, Any]],
     *,
-    timeout: float,
     use_json_schema: bool = True,
 ) -> dict[str, Any]:
     url = f"{config.vlm_base_url}/chat/completions"
@@ -454,6 +463,28 @@ def _post_chat_completion(
         "temperature": 0.0,
         "messages": messages,
     }
+    if config.vlm_provider == "yandex":
+        model = config.vlm_model
+        uri_folder, separator, model_name = model.removeprefix("gpt://").partition("/")
+        if model.startswith("gpt://"):
+            if not uri_folder or not separator or not model_name.strip("/"):
+                raise VlmError("invalid_model_uri")
+            if config.yandex_folder_id and config.yandex_folder_id != uri_folder:
+                raise VlmError("folder_mismatch")
+            folder_id = uri_folder
+        else:
+            folder_id = config.yandex_folder_id
+            if not folder_id:
+                raise VlmError("missing_yandex_folder")
+            model = f"gpt://{folder_id}/{model}"
+        headers["Authorization"] = f"Api-Key {config.vlm_api_key}"
+        headers["OpenAI-Project"] = folder_id
+        body["model"] = model
+        body["reasoning_effort"] = "none"
+    limit_field = (
+        "max_tokens" if config.vlm_provider == "openai_compatible" else "max_completion_tokens"
+    )
+    body[limit_field] = config.vlm_max_completion_tokens
     if use_json_schema:
         body["response_format"] = {
             "type": "json_schema",
@@ -465,7 +496,7 @@ def _post_chat_completion(
         }
     else:
         body["response_format"] = {"type": "json_object"}
-    return {"url": url, "headers": headers, "json": body, "timeout": timeout}
+    return {"url": url, "headers": headers, "json": body}
 
 
 async def _call_openai_compatible(
@@ -474,28 +505,108 @@ async def _call_openai_compatible(
     *,
     timeout: float,
 ) -> dict[str, Any]:
-    from ..orchestrator import TransientAgentError
+    from ..orchestrator import TransientAgentError, agent_deadline, agent_trace
 
+    trace = agent_trace.get()
+    stage_deadline = agent_deadline.get()
+    deadline = monotonic() + timeout
+    if stage_deadline is not None:
+        # Leave time for Vision to write a blocking clarification before the stage is cancelled.
+        deadline = min(deadline, stage_deadline - 0.1)
     async with httpx.AsyncClient() as client:
-        for use_schema in (True, False):
-            req = _post_chat_completion(config, messages, timeout=timeout, use_json_schema=use_schema)
+        for request_attempt, use_schema in enumerate((True, False), start=1):
+            started = monotonic()
+            fields = {
+                "provider": config.vlm_provider,
+                "request_attempt": request_attempt,
+                "response_format": "json_schema" if use_schema else "json_object",
+            }
             try:
-                resp = await client.post(
-                    req["url"], headers=req["headers"], json=req["json"], timeout=req["timeout"]
-                )
-            except (httpx.TimeoutException, httpx.TransportError) as err:
-                raise TransientAgentError(str(err)) from err
+                req = _post_chat_completion(config, messages, use_json_schema=use_schema)
+            except VlmError as error:
+                if trace:
+                    trace("failed", **fields, error_code=str(error), duration_ms=0)
+                raise
+            try:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                async with asyncio.timeout(remaining):
+                    resp = await client.post(
+                        req["url"], headers=req["headers"], json=req["json"], timeout=remaining
+                    )
+            except (TimeoutError, httpx.TransportError, asyncio.CancelledError) as error:
+                if isinstance(error, asyncio.CancelledError):
+                    code = "cancelled"
+                elif isinstance(error, (TimeoutError, httpx.TimeoutException)):
+                    code = "timeout"
+                else:
+                    code = "transport_error"
+                if trace:
+                    trace("transient_error" if code == "transport_error" else "failed",
+                          **fields, error_code=code,
+                          timeout_ms=max(0, round((deadline - started) * 1000)),
+                          duration_ms=round((monotonic() - started) * 1000))
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                if code == "timeout":
+                    raise VlmResponseTimeout("VLM response deadline exceeded") from None
+                raise TransientAgentError(f"VLM {code}") from None
 
-            if resp.status_code == 429 or resp.status_code >= 500:
-                raise TransientAgentError(f"VLM upstream HTTP {resp.status_code}")
-            if resp.status_code == 400 and use_schema:
-                # Some OpenAI-compatible providers reject strict json_schema -> fallback to json_object.
-                continue
-            resp.raise_for_status()
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-            return json.loads(_strip_code_fences(content))
-    raise RuntimeError("VLM failed to return JSON")
+            status = resp.status_code
+            fields.update(http_status=status, duration_ms=round((monotonic() - started) * 1000))
+            if not resp.is_success:
+                code = {
+                    400: "invalid_request", 401: "authentication", 403: "permission",
+                    404: "not_found", 429: "rate_limit",
+                }.get(status, "upstream_error")
+                try:
+                    upstream_error = resp.json().get("error")
+                except (ValueError, AttributeError):
+                    upstream_error = None
+                if isinstance(upstream_error, dict) and upstream_error.get("code") in (
+                    "insufficient_quota", "credit_balance_exhausted",
+                    "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+                ):
+                    code = "quota_exhausted"
+                if status == 400 and use_schema:
+                    if trace:
+                        trace("format_fallback", **fields, error_code=code)
+                    continue
+                retryable = (status == 429 and code != "quota_exhausted") or 500 <= status < 600
+                if trace:
+                    trace("transient_error" if retryable else "failed", **fields, error_code=code)
+                message = f"VLM HTTP {status} ({code})"
+                if retryable:
+                    raise TransientAgentError(message)
+                raise VlmError(message)
+
+            try:
+                data = resp.json()
+                usage = data.get("usage")
+                if isinstance(usage, dict):
+                    for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                        value = usage.get(name)
+                        if type(value) is int and value >= 0:
+                            fields[name] = value
+                choice = data["choices"][0]
+                if choice.get("finish_reason") == "length":
+                    raise VlmError("completion_token_limit")
+                content = choice["message"]["content"]
+                if not isinstance(content, str):
+                    raise VlmError("invalid_response")
+                payload = json.loads(_strip_code_fences(content))
+                if not isinstance(payload, dict):
+                    raise VlmError("invalid_response")
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError, VlmError) as error:
+                code = str(error) if isinstance(error, VlmError) else "invalid_response"
+                if trace:
+                    trace("failed", **fields, error_code=code)
+                raise VlmError(code) from None
+            if trace:
+                trace("finished", **fields)
+            return payload
+    raise VlmError("no_response")
 
 
 async def synthesize_netlist_vlm(

@@ -1,8 +1,11 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from time import monotonic
+from typing import TypeVar
 from uuid import UUID, uuid4
 
 from .agents import safety, tutor
@@ -16,6 +19,12 @@ class TransientAgentError(Exception):
     """Adapters may signal a retryable 429 or 5xx response."""
 
 
+agent_trace: ContextVar[Callable[..., None] | None] = ContextVar("agent_trace", default=None)
+agent_deadline: ContextVar[float | None] = ContextVar("agent_deadline", default=None)
+OcrAdapter = Callable[[Path], Awaitable[str]]
+T = TypeVar("T")
+
+
 class TurnBudget:
     def __init__(
         self, files: Files, session_id: UUID, event: Event, seconds: float,
@@ -24,9 +33,18 @@ class TurnBudget:
         self.files = files
         self.session_id = session_id
         self.event = event
-        self.deadline = monotonic() + seconds
+        self.started = monotonic()
+        self.deadline = self.started + seconds
         self.call_timeout = call_timeout
         self.steps = 0
+        self.usage: dict[str, int] = {}
+
+    def log_agent_request(self, outcome: str, **fields: object) -> None:
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            count = fields.get(key)
+            if type(count) is int:
+                self.usage[key] = self.usage.get(key, 0) + count
+        self.log("vlm", outcome, **fields)
 
     def log(self, stage: str, outcome: str, **fields: object) -> None:
         self.files.trace(
@@ -47,27 +65,43 @@ class TurnBudget:
         return monotonic()
 
     async def call(
-        self, stage: str, agent: Callable[[Path], Awaitable[None]], turn: Path,
-        output: str,
-    ) -> None:
+        self, stage: str, agent: Callable[[Path], Awaitable[T]], argument: Path,
+        output: str | None = None, *, stage_timeout: float | None = None,
+    ) -> T:
         for attempt in range(3):
             started = self.start(stage)
-            (turn / output).unlink(missing_ok=True)
-            timeout = min(self.call_timeout, self.deadline - monotonic())
+            if output is not None:
+                (argument / output).unlink(missing_ok=True)
+            timeout = min(stage_timeout or self.call_timeout, self.deadline - monotonic())
+            trace_token = agent_trace.set(partial(self.log_agent_request, attempt=attempt + 1))
+            deadline_token = agent_deadline.set(monotonic() + timeout)
             try:
-                await asyncio.wait_for(agent(turn), timeout=timeout)
+                result = await asyncio.wait_for(agent(argument), timeout=timeout)
             except TransientAgentError:
-                self.log(stage, "transient_error", attempt=attempt + 1)
+                self.log(stage, "transient_error", attempt=attempt + 1,
+                         duration_ms=round((monotonic() - started) * 1000))
                 delay = 0.1 * 2**attempt
                 if attempt == 2 or self.deadline - monotonic() <= delay:
                     raise
                 await asyncio.sleep(delay)
             except TimeoutError:
-                self.log(stage, "timeout", duration_ms=round((monotonic() - started) * 1000))
+                self.log(stage, "timeout", attempt=attempt + 1,
+                         timeout_ms=round(timeout * 1000),
+                         duration_ms=round((monotonic() - started) * 1000))
+                raise
+            except Exception as error:
+                self.log(stage, "failed", attempt=attempt + 1,
+                         error_type=type(error).__name__,
+                         duration_ms=round((monotonic() - started) * 1000))
                 raise
             else:
-                self.log(stage, "finished", duration_ms=round((monotonic() - started) * 1000))
-                return
+                self.log(stage, "finished", attempt=attempt + 1,
+                         duration_ms=round((monotonic() - started) * 1000))
+                return result
+            finally:
+                agent_deadline.reset(deadline_token)
+                agent_trace.reset(trace_token)
+        raise RuntimeError("Agent retry loop finished without a result")
 
 
 class Orchestrator:
@@ -76,10 +110,11 @@ class Orchestrator:
     def __init__(
         self, root: Path, vision: VisionAgent, docs: DocsAgent,
         *, call_timeout: float = 15, turn_timeout: float = 30,
-        clarification_timeout: float = 8,
+        clarification_timeout: float = 8, vision_timeout: float | None = None,
     ) -> None:
         if not (0 < call_timeout <= 15 and 0 < turn_timeout <= 30
-                and 0 < clarification_timeout <= 8):
+                and 0 < clarification_timeout <= 8
+                and (vision_timeout is None or 0 < vision_timeout <= turn_timeout)):
             raise ValueError("Invalid time budgets")
         self.files = Files(root)
         self.vision = vision
@@ -87,6 +122,7 @@ class Orchestrator:
         self.call_timeout = call_timeout
         self.turn_timeout = turn_timeout
         self.clarification_timeout = clarification_timeout
+        self.vision_timeout = vision_timeout
         self._locks: dict[UUID, asyncio.Lock] = {}
 
     def new_session(self) -> SessionState:
@@ -102,22 +138,30 @@ class Orchestrator:
     def _save(self, state: SessionState) -> None:
         write_model(self.files.session(state.id) / "state.json", state)
 
-    async def handle(self, session_id: UUID, event: Event) -> SessionState:
+    async def handle(
+        self, session_id: UUID, event: Event, *,
+        ocr: OcrAdapter | None = None, image_path: Path | None = None,
+    ) -> SessionState:
         async with self._locks.setdefault(session_id, asyncio.Lock()):
             state = self.get_session(session_id)
             if event.id in state.processed:
                 return state
+            turn = self.files.turn(session_id, event.id)
+            text_clarification = event.kind == "clarify" and not any(turn.glob("image.*"))
             seconds = (
-                self.clarification_timeout if event.kind == "clarify" else self.turn_timeout
+                self.clarification_timeout if text_clarification else self.turn_timeout
             )
             budget = TurnBudget(self.files, session_id, event, seconds, self.call_timeout)
-            turn = self.files.turn(session_id, event.id)
             previous_status = state.status
             if event.kind in {"approve", "reject"}:
                 self._resolve_action(state, event, budget)
+                write_model(turn / "input.json", event)
             else:
                 self._validate_message(state, event)
                 try:
+                    if ocr is not None and image_path is not None:
+                        recognized = await budget.call("ocr", ocr, image_path)
+                        event = Event.model_validate({**event.model_dump(), "ocr": recognized})
                     await self._analyze(state, event, turn, budget)
                 except Exception as error:
                     budget.log("workflow", "failed", error_type=type(error).__name__)
@@ -130,13 +174,15 @@ class Orchestrator:
                 write_text(turn / "04_final_reply.md", state.reply + "\n")
             state.processed.append(event.id)
             self._save(state)
-            budget.log("transition", state.status, previous_status=previous_status)
+            budget.log("transition", state.status, previous_status=previous_status,
+                       duration_ms=round((monotonic() - budget.started) * 1000), **budget.usage)
             return state
 
     @staticmethod
     def _validate_message(state: SessionState, event: Event) -> None:
         if event.kind == "clarify" and (
             state.question is None or state.question.id != event.target
+            or (event.question_turn is not None and event.question_turn != state.netlist_turn)
         ):
             raise ValueError("No matching clarification question")
         if not event.text.strip() and not event.ocr.strip():
@@ -163,7 +209,10 @@ class Orchestrator:
         if event.kind == "clarify" and state.netlist_turn is not None:
             previous = self.files.turn(state.id, state.netlist_turn) / "02_netlist.json"
             write_text(turn / "previous_netlist.json", previous.read_text(encoding="utf-8"))
-        await budget.call("vision", self.vision, turn, "02_netlist.json")
+        await budget.call(
+            "vision", self.vision, turn, "02_netlist.json",
+            stage_timeout=self.vision_timeout,
+        )
         netlist = Netlist.model_validate_json((turn / "02_netlist.json").read_bytes())
         kit_item = event.kit_item
         if kit_item is None and event.kind == "clarify":

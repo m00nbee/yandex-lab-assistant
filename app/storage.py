@@ -7,20 +7,22 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from .schemas import UserProfile
+from .schemas import MAX_PROFILE_ITEMS, UserProfile
 
 
 def write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, delete=False
-    ) as temporary:
-        temporary_path = Path(temporary.name)
+    temporary_path = None
     try:
-        temporary_path.write_text(content, encoding="utf-8")
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(content)
         os.replace(temporary_path, path)
     finally:
-        temporary_path.unlink(missing_ok=True)
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def write_model(path: Path, value: BaseModel) -> None:
@@ -58,6 +60,8 @@ class Files:
         with self._profile_lock:
             profile = self.profile()
             if item not in profile.available_kit:
+                if len(profile.available_kit) >= MAX_PROFILE_ITEMS:
+                    raise ValueError(f"В профиле уже {MAX_PROFILE_ITEMS} деталей. Освободите место и повторите.")
                 profile.available_kit.append(item)
                 self.update_profile(profile)
 

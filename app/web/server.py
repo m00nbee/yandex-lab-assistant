@@ -5,7 +5,6 @@ image.<ext> before Orchestrator.handle runs, so Vision finds them next to input.
 """
 
 import json
-from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -18,19 +17,19 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from ..agents import safety
-from ..orchestrator import Orchestrator
+from ..orchestrator import OcrAdapter, Orchestrator
 from ..rag.index import IndexNotBuilt, load_index
-from ..schemas import DiagnosticReport, Event, PendingAction, SessionState, UserProfile
+from ..schemas import (
+    MAX_PROFILE_ITEM, MAX_PROFILE_ITEMS, DiagnosticReport, Event, PendingAction,
+    SessionState, UserProfile,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
-MAX_PROFILE_ITEM = 120
-MAX_PROFILE_ITEMS = 100
 ACTION_LABELS = {
     "confirm_power_off": "Питание отключено, продолжить",
     "save_kit_item": "Сохранить в профиль",
 }
-OcrAdapter = Callable[[Path], Awaitable[str]]
 
 
 def image_extension(data: bytes) -> str | None:
@@ -111,6 +110,7 @@ def create_app(
             "id": str(state.id),
             "status": state.status,
             "question": state.question.question if state.question else None,
+            "question_turn": str(state.netlist_turn) if state.question and state.netlist_turn else None,
             "pending": [action_view(action) for action in state.pending],
         }
 
@@ -189,12 +189,17 @@ def create_app(
         session_id: UUID,
         text: str = Form(""),
         kit_item: str = Form(""),
+        question_turn: UUID | None = Form(None),
         image: UploadFile | None = File(None),
     ) -> dict:
         state = load_state(session_id)
         text = text.strip()
         if not text:
             raise HTTPException(400, "Опишите симптом или ответьте на вопрос текстом")
+        if question_turn is not None and (
+            state.question is None or state.netlist_turn != question_turn
+        ):
+            raise HTTPException(409, "Вопрос уже изменился. Откройте диалог заново.")
         data = b""
         extension = None
         if image is not None and image.filename:
@@ -216,26 +221,26 @@ def create_app(
             image_path = turn / f"image.{extension}"
             image_path.parent.mkdir(parents=True, exist_ok=True)
             image_path.write_bytes(data)
-        recognized = await ocr(image_path) if ocr is not None and image_path is not None else ""
         clarify = state.question is not None
         try:
             event = Event(
                 id=event_id, kind="clarify" if clarify else "message", text=text,
                 target=state.question.id if clarify else None,
-                ocr=recognized, kit_item=kit_item.strip() or None,
+                question_turn=state.netlist_turn if clarify else None,
+                kit_item=kit_item.strip() or None,
             )
         except ValidationError as error:
             raise HTTPException(422, error.errors(include_url=False, include_context=False)) from None
 
+        try:
+            state = await orchestrator.handle(session_id, event, ocr=ocr, image_path=image_path)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
         user_entry = chat.append(session_id, {
             "role": "user", "text": text, "turn": str(event_id),
             "image": image_path is not None, "kit_item": event.kit_item,
             "clarification": clarify,
         })
-        try:
-            state = await orchestrator.handle(session_id, event)
-        except ValueError as error:
-            raise HTTPException(409, str(error)) from None
         reply = chat.append(session_id, {
             "role": "assistant", "text": state.reply, "turn": str(event_id),
             "status": state.status, "question": state.status == "waiting_clarification",
@@ -250,15 +255,15 @@ def create_app(
         if action is None:
             raise HTTPException(409, "Действие уже обработано или не найдено")
         before = state.reply
+        event = Event(kind=body.decision, target=str(action_id))
         try:
-            state = await orchestrator.handle(
-                session_id, Event(kind=body.decision, target=str(action_id))
-            )
+            state = await orchestrator.handle(session_id, event)
         except ValueError as error:
             raise HTTPException(409, str(error)) from None
         mark = "✓" if body.decision == "approve" else "✗ Отклонено:"
         user_entry = chat.append(session_id, {
             "role": "user", "text": f"{mark} {action_view(action)['label']}", "action": True,
+            "turn": str(event.id),
         })
         if state.reply.startswith(before):
             delta = state.reply[len(before):].strip()
@@ -266,6 +271,7 @@ def create_app(
             delta = state.reply.strip()
         reply = chat.append(session_id, {
             "role": "assistant", "status": state.status,
+            "turn": str(event.id),
             "text": delta or ("Действие отклонено." if body.decision == "reject" else "Принято."),
         })
         return {"state": state_view(state), "messages": [user_entry, reply]}

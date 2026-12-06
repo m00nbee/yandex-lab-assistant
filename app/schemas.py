@@ -5,6 +5,9 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+MAX_PROFILE_ITEM = 120
+MAX_PROFILE_ITEMS = 100
+
 
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -96,9 +99,10 @@ class Event(Contract):
     kind: Literal["message", "clarify", "approve", "reject"]
     text: str = Field(default="", max_length=4000)
     target: str | None = None
+    question_turn: UUID | None = None
     # Filled by the trusted image adapter, separately from the chat text.
     ocr: str = Field(default="", max_length=12000)
-    kit_item: str | None = Field(default=None, min_length=1, max_length=120)
+    kit_item: str | None = Field(default=None, min_length=1, max_length=MAX_PROFILE_ITEM)
 
 
 class SessionState(Contract):

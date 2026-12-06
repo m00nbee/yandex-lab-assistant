@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -30,6 +31,7 @@ from app.cv.vlm import (
     patch_netlist_deterministic,
     synthesize_netlist_vlm,
 )
+from app.demo import fixture_docs, fixture_vision
 from app.orchestrator import Orchestrator, TransientAgentError
 from app.schemas import Ambiguity, Component, DiagnosticReport, Event, Net, Netlist
 from app.storage import write_model
@@ -434,6 +436,136 @@ class CvSchemasAndClarifyTest(unittest.TestCase):
 
 
 class CvAsyncPipelineTest(unittest.IsolatedAsyncioTestCase):
+    async def test_vlm_timeout_requests_new_photo_without_simulating(self):
+        cfg = CvConfig(vlm_api_key="test-key", vlm_timeout_seconds=0.25)
+
+        async def slow_post(_url, **_kwargs):
+            await asyncio.sleep(10)
+
+        docs = AsyncMock(side_effect=AssertionError("Unverified circuit reached Docs"))
+        with tempfile.TemporaryDirectory() as root:
+            app = Orchestrator(Path(root), vision_agent, docs, clarification_timeout=0.1)
+            session = app.new_session()
+            event = Event(kind="message", text="Проверь схему")
+            turn = app.files.turn(session.id, event.id)
+            turn.mkdir(parents=True)
+            (turn / "image.jpg").write_bytes(b"fixture")
+            post = AsyncMock(side_effect=slow_post)
+            with (
+                patch("app.cv.pipeline.load_config", return_value=cfg),
+                patch("app.cv.pipeline.run_cv_stage", return_value=({}, b"jpg", b"jpg")),
+                patch("httpx.AsyncClient.post", new=post),
+            ):
+                state = await app.handle(session.id, event)
+                self.assertEqual(
+                    state.status, "waiting_clarification",
+                    app.files.trace_path.read_text(encoding="utf-8"),
+                )
+                self.assertIn("не успела", state.reply)
+                state = await app.handle(
+                    session.id, Event(kind="clarify", text="Повтори", target=state.question.id)
+                )
+                self.assertEqual(state.status, "waiting_clarification")
+                post.assert_awaited_once()
+                replacement = Event(kind="clarify", text="Новое фото", target=state.question.id)
+                replacement_turn = app.files.turn(session.id, replacement.id)
+                replacement_turn.mkdir(parents=True)
+                (replacement_turn / "image.jpg").write_bytes(b"fixture")
+                state = await app.handle(session.id, replacement)
+                self.assertEqual(state.status, "waiting_clarification")
+            docs.assert_not_awaited()
+            self.assertEqual(post.await_count, 2)
+            trace = app.files.trace_path.read_text(encoding="utf-8")
+            self.assertIn('"error_code": "timeout"', trace)
+
+    async def test_yandex_auth_retry_and_usage_in_turn_trace(self):
+        cfg = CvConfig(
+            vlm_api_key="secret-test-key",
+            vlm_base_url="https://ai.api.cloud.yandex.net/v1",
+            vlm_model="qwen3.6-35b-a3b",
+            yandex_folder_id="test-folder",
+            vlm_max_completion_tokens=1200,
+        )
+        content = Netlist(board_type="breadboard", components=[], nets=[]).model_dump_json()
+
+        async def vision(turn: Path) -> None:
+            netlist = await synthesize_netlist_vlm(
+                cfg, b"private-image", b"annotated", {}, "private-prompt", ""
+            )
+            write_model(turn / "02_netlist.json", netlist)
+
+        async def docs(turn: Path) -> None:
+            write_model(turn / "03_specs_and_sim.json", DiagnosticReport(summary="Готово"))
+
+        with tempfile.TemporaryDirectory() as root:
+            app = Orchestrator(Path(root), vision, docs)
+            session = app.new_session()
+            responses = [
+                httpx.ConnectError("private-url"),
+                httpx.Response(503),
+                httpx.Response(400),
+                httpx.Response(200, json={
+                    "choices": [{"message": {"content": content}}],
+                    "usage": {"prompt_tokens": 23, "completion_tokens": 7, "total_tokens": 30},
+                }),
+            ]
+            post = AsyncMock(side_effect=responses)
+            with patch("httpx.AsyncClient.post", new=post):
+                result = await app.handle(session.id, Event(kind="message", text="Плата"))
+            self.assertEqual(result.status, "done")
+            request = post.await_args.kwargs
+            self.assertEqual(request["headers"]["Authorization"], "Api-Key secret-test-key")
+            self.assertEqual(request["headers"]["OpenAI-Project"], "test-folder")
+            self.assertEqual(request["json"]["model"], "gpt://test-folder/qwen3.6-35b-a3b")
+            self.assertEqual(request["json"]["max_completion_tokens"], 1200)
+            self.assertEqual(request["json"]["reasoning_effort"], "none")
+            trace = app.files.trace_path.read_text(encoding="utf-8")
+            rows = [json.loads(line) for line in trace.splitlines()]
+            requests = [row for row in rows if row["stage"] == "vlm"]
+            self.assertEqual([row["attempt"] for row in requests], [1, 2, 3, 3])
+            self.assertEqual([row["outcome"] for row in requests], [
+                "transient_error", "transient_error", "format_fallback", "finished",
+            ])
+            self.assertEqual(rows[-1]["total_tokens"], 30)
+            for value in ("secret-test-key", "private-url", "private-prompt", "test-folder"):
+                self.assertNotIn(value, trace)
+
+    async def test_yandex_permanent_errors_keep_question_without_retry(self):
+        cfg = CvConfig(
+            vlm_base_url="https://ai.api.cloud.yandex.net/v1",
+            vlm_api_key="key",
+            vlm_model="gpt://test-folder/qwen3.6-35b-a3b",
+        )
+        async def vision(turn: Path) -> None:
+            if not (turn / "previous_netlist.json").exists():
+                await fixture_vision(turn)
+                return
+            await synthesize_netlist_vlm(cfg, b"jpg", b"jpg", {}, "", "")
+
+        for status, upstream_code, expected_code in (
+            (401, "private-error", "authentication"),
+            (403, "private-error", "permission"),
+            (429, "insufficient_quota", "quota_exhausted"),
+        ):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as root:
+                app = Orchestrator(Path(root), vision, fixture_docs)
+                session = app.new_session()
+                await app.handle(session.id, Event(kind="message", text="Плата"))
+                post = AsyncMock(return_value=httpx.Response(
+                    status, json={"error": {"code": upstream_code}}
+                ))
+                with patch("httpx.AsyncClient.post", new=post):
+                    result = await app.handle(
+                        session.id, Event(kind="clarify", text="да", target="Q1")
+                    )
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.question.id, "Q1")
+                post.assert_awaited_once()
+                trace = app.files.trace_path.read_text(encoding="utf-8")
+                self.assertIn(f'"http_status": {status}', trace)
+                self.assertIn(f'"error_code": "{expected_code}"', trace)
+                self.assertNotIn("private-error", trace)
+
     async def test_vlm_429_raises_transient_and_succeeds_with_mock(self):
         cfg = CvConfig(vlm_api_key="test-key", yolo_enabled=False, ocr_enabled=False)
         req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
@@ -471,7 +603,8 @@ class CvAsyncPipelineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(nl.components), 3)
         self.assertEqual(nl.ambiguities, [])
 
-    async def test_orchestrator_end_to_end_with_offline_cv_and_clarify(self):
+    @patch("app.cv.pipeline.load_config", return_value=CvConfig())
+    async def test_orchestrator_end_to_end_with_offline_cv_and_clarify(self, _config):
         async def dummy_docs(turn: Path) -> None:
             nl = Netlist.model_validate_json((turn / "02_netlist.json").read_bytes())
             r1 = next(c for c in nl.components if c.type == "resistor")

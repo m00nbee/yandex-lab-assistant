@@ -5,6 +5,7 @@
 const $ = (id) => document.getElementById(id);
 let sessionId = null;
 let profile = null;
+let questionTurn = null;
 let attachedUrl = null;
 
 const STATUS = {
@@ -267,6 +268,7 @@ function actionBox(action) {
 }
 
 function renderState(state, title) {
+  questionTurn = state.question_turn;
   document.querySelectorAll(".action").forEach((box) => box.remove());
   const bodies = $("messages").querySelectorAll(".entry.assistant .body");
   const last = bodies[bodies.length - 1];
@@ -370,6 +372,7 @@ async function send(event) {
   const form = new FormData();
   form.append("text", text);
   form.append("kit_item", $("kit-item").value.trim());
+  if (questionTurn) form.append("question_turn", questionTurn);
   const file = $("image").files[0];
   if (file) form.append("image", file);
   $("send").disabled = true;

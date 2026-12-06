@@ -37,7 +37,10 @@ def main() -> None:
         vlm_state = f"VLM ({cfg.vlm_model})" if cfg.has_vlm else "локальный CV (без ключа VLM)"
         notice = f"CV: YOLO+OpenCV+{vlm_state}, OCR и RAG — настоящие; Docs — тестовая заглушка."
 
-    orchestrator = Orchestrator(args.root, vision, with_rag_evidence(fixture_docs))
+    orchestrator = Orchestrator(
+        args.root, vision, with_rag_evidence(fixture_docs),
+        vision_timeout=25 if args.vision == "real" else None,
+    )
     app = create_app(
         orchestrator,
         docs_dir=args.root / "data/docs",
