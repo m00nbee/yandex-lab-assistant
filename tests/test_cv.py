@@ -210,6 +210,29 @@ class CvOcrAndPipelineTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(resp.json()["state"]["status"], "blocked")
 
+    def test_web_main_entrypoint_configures_notice(self):
+        import sys
+        from fastapi.testclient import TestClient
+        from app.web import __main__ as web_main
+
+        for mode in ("real", "demo"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "data/docs").mkdir(parents=True)
+                captured = {}
+
+                def fake_uvicorn_run(app, host, port):
+                    captured["app"] = app
+
+                with patch.object(sys, "argv", ["app.web", "--root", str(root), "--vision", mode]), \
+                     patch("uvicorn.run", side_effect=fake_uvicorn_run):
+                    web_main.main()
+
+                with TestClient(captured["app"]) as client:
+                    cfg_resp = client.get("/api/config")
+                    self.assertEqual(cfg_resp.status_code, 200)
+                    self.assertTrue(cfg_resp.json()["notice"])
+
     def test_yolo_and_opencv_nms_fusion(self):
         from app.cv.detector import detect_components
 

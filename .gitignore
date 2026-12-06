@@ -9,3 +9,4 @@ data/rag_index/
 logs/
 evaluation/reports/
 models/*.pt
+!models/pcb-yolov8s-detection.pt

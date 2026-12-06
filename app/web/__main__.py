@@ -30,19 +30,19 @@ def main() -> None:
     if args.vision == "demo":
         vision = fixture_vision
         ocr = None
-        mode_label = "Демо: Vision и Docs — тестовые заглушки, RAG — настоящий"
+        notice = "Демо-режим: Vision и Docs — тестовые заглушки, RAG — настоящий."
     else:
         vision = vision_agent
         ocr = ocr_image
         vlm_state = f"VLM ({cfg.vlm_model})" if cfg.has_vlm else "локальный CV (без ключа VLM)"
-        mode_label = f"CV: YOLO+OpenCV+{vlm_state}, OCR и RAG — настоящие; Docs — заглушка"
+        notice = f"CV: YOLO+OpenCV+{vlm_state}, OCR и RAG — настоящие; Docs — тестовая заглушка."
 
     orchestrator = Orchestrator(args.root, vision, with_rag_evidence(fixture_docs))
     app = create_app(
         orchestrator,
         docs_dir=args.root / "data/docs",
         ocr=ocr,
-        mode_label=mode_label,
+        notice=notice,
     )
     uvicorn.run(app, host=args.host, port=args.port)
 
