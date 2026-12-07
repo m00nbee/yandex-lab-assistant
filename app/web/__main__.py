@@ -10,10 +10,11 @@ from pathlib import Path
 
 import uvicorn
 
+from ..agents.docs import docs_agent
 from ..agents.vision import vision_agent
 from ..demo import fixture_docs, fixture_vision
 from ..orchestrator import Orchestrator
-from ..rag.evidence import rag_docs, with_rag_evidence
+from ..rag.evidence import with_rag_evidence
 from ..rag.index import ROOT, rag_search
 from .server import create_app
 
@@ -38,11 +39,11 @@ def main() -> None:
         from ..cv.ocr import ocr_image
 
         cfg = load_config()
-        docs = partial(rag_docs, search=search)
+        docs = partial(docs_agent, search=search)
         vision = vision_agent
         ocr = ocr_image
         vlm_state = f"VLM ({cfg.vlm_model})" if cfg.has_vlm else "локальный CV (без ключа VLM)"
-        notice = f"CV: YOLO+OpenCV+{vlm_state}, OCR и поиск по даташитам. Расчёт цепи пока недоступен."
+        notice = f"CV: YOLO+OpenCV+{vlm_state}, OCR, RAG и FastMCP-симулятор (circuit-mcp)."
 
     orchestrator = Orchestrator(
         args.root, vision, docs,

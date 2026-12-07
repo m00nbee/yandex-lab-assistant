@@ -10,3 +10,4 @@ pillow>=10,<14
 opencv-python>=4.10,<5
 ultralytics>=8.3,<9
 rapidocr-onnxruntime>=1.4,<2
+mcp>=1.2,<2

@@ -2,7 +2,11 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
+import httpx
+
+from app.agents.docs import eval_factory as docs_eval_factory
 from app.agents.vision import eval_factory
 from app.schemas import DiagnosticReport, Evidence, Netlist
 from app.storage import write_model
@@ -59,6 +63,20 @@ class GoldenRunnerTest(unittest.IsolatedAsyncioTestCase):
     async def test_oracle_pipeline_scores_full_marks(self):
         with tempfile.TemporaryDirectory() as root:
             results, summary = await evaluate(load_cases(), Path(root), docs_factory=oracle_docs)
+        failures = {r.id: r.checks for r in results if not all(r.checks.values())}
+        self.assertEqual(failures, {})
+        for name, item in summary.items():
+            if "target" in item:
+                with self.subTest(metric=name):
+                    self.assertEqual(item["value"], 1.0)
+
+    async def test_real_docs_and_mcp_pipeline_scores_full_marks(self):
+        req = httpx.Request("GET", "https://html.duckduckgo.com/html/")
+        empty_resp = httpx.Response(200, text="<html><body></body></html>", request=req)
+        with tempfile.TemporaryDirectory() as root, patch(
+            "httpx.AsyncClient.get", new=AsyncMock(return_value=empty_resp)
+        ):
+            results, summary = await evaluate(load_cases(), Path(root), docs_factory=docs_eval_factory)
         failures = {r.id: r.checks for r in results if not all(r.checks.values())}
         self.assertEqual(failures, {})
         for name, item in summary.items():

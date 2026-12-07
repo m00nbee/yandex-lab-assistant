@@ -2,9 +2,9 @@
 
 A factory takes a GoldenCase and returns an agent (Callable[[Path], Awaitable[None]]).
 Real adapters ignore the case: `def factory(case): return real_vision`.
-By default Vision replays the reference netlist from the case, and Docs is the
-baseline (RAG citations only, no circuit analysis), so root-cause accuracy stays low
-until the Docs & Simulation agent is plugged in.
+By default Vision replays the reference netlist from the case and Docs runs the
+FastMCP simulation + RAG agent (`app.agents.docs:eval_factory`); pass
+`--docs evaluation.run:baseline_docs` for the RAG-only baseline.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.agents import tutor
+from app.agents.docs import docs_agent
 from app.agents.vision import vision_agent
 from app.orchestrator import Orchestrator
 from app.rag.evidence import rag_docs
@@ -105,6 +106,12 @@ def replay_vision(case: GoldenCase) -> Agent:
         write_model(turn / "02_netlist.json", netlist or case.netlist)
 
     return agent
+
+
+def default_docs(case: GoldenCase) -> Agent:
+    """Real Docs & Simulation adapter backed by local RAG and FastMCP (`circuit-mcp`)."""
+
+    return docs_agent
 
 
 def baseline_docs(case: GoldenCase) -> Agent:
@@ -262,7 +269,7 @@ def metrics(results: list[CaseResult]) -> dict[str, dict]:
 async def evaluate(
     cases: list[GoldenCase], root: Path,
     vision_factory: Callable[[GoldenCase], Agent] = replay_vision,
-    docs_factory: Callable[[GoldenCase], Agent] = baseline_docs,
+    docs_factory: Callable[[GoldenCase], Agent] = default_docs,
 ) -> tuple[list[CaseResult], dict[str, dict]]:
     results = [await run_case(case, root, vision_factory, docs_factory) for case in cases]
     return results, metrics(results)
@@ -272,7 +279,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m evaluation.run", description=__doc__.splitlines()[0])
     parser.add_argument("--cases", type=Path, default=CASES_PATH)
     parser.add_argument("--vision", default="evaluation.run:replay_vision")
-    parser.add_argument("--docs", default="evaluation.run:baseline_docs")
+    parser.add_argument("--docs", default="app.agents.docs:eval_factory")
     parser.add_argument("--only", nargs="*", help="Только эти ID кейсов")
     parser.add_argument("--report", type=Path, default=HERE / "reports/latest.json")
     args = parser.parse_args()

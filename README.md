@@ -25,7 +25,7 @@ python -m unittest discover -s tests -v
 - Профиль хранится в `data/memory/user_profile.json`. Методы `profile`, `update_profile` и `clear_profile` предназначены для явных действий пользователя. Предложение из диалога проходит через отдельное подтверждение.
 - Сессии сохраняются в `data/sessions`, события исполнения в `logs/trace.jsonl`. Запись `stage=transition` содержит длительность хода от входа в оркестратор, включая OCR, и суммарный расход токенов, когда его вернул провайдер. Тексты и значения аргументов остаются в артефактах сессии.
 
-Веб-чат использует этот контракт с OCR, CV и локальным RAG. До подключения MCP веб-чат показывает справочные данные без расчёта цепи. Правила Safety Guard проверяют типовые формулировки.
+Веб-чат использует этот контракт с OCR, CV, локальным RAG и FastMCP-сервером `circuit-mcp` (`simulate_circuit`, `check_limits`, `search_web_datasheet`). Правила Safety Guard проверяют типовые формулировки.
 
 ## RAG по даташитам
 
@@ -38,7 +38,7 @@ PDF лежат в `data/docs/` (что собрать — в [data/docs/README.m
 
 ## Веб-чат
 
-`python -m app.web [--root .] [--port 8000]`: FastAPI с одной статической страницей без сборки фронтенда. Режим `--vision real` использует CV и OCR, `--vision demo` воспроизводит тестовый Netlist. Локальный RAG доступен в обоих режимах. Тестовый отчёт Docs используется только в демо.
+`python -m app.web [--root .] [--port 8000]`: FastAPI с одной статической страницей без сборки фронтенда. Режим `--vision real` использует CV, OCR и FastMCP `Docs & Simulation` (`app.agents.docs:docs_agent`), `--vision demo` воспроизводит тестовый Netlist и тестовый отчёт Docs. Локальный RAG доступен в обоих режимах.
 
 - Фото (JPEG, PNG или WebP до 10 МБ, тип определяется по сигнатуре файла) сохраняется в каталог хода как `image.<ext>` до вызова `handle`. Vision находит его рядом с `input.json`. Оркестратор запускает OCR в бюджете хода и передаёт распознанный текст в Safety Guard до Vision.
 - Пока есть уточняющий вопрос, веб-чат отправляет ответ с ID хода, выпустившего вопрос. На ответ из устаревшей вкладки API возвращает `409` и сохраняет текущий вопрос.
@@ -63,7 +63,7 @@ conda run --no-capture-output -n yandex-final-project python -X utf8 -m app.web 
 
 В `evaluation/golden_cases.json` 13 кейсов по SDD §15: 6 ошибок сборки, 3 с неполными данными, неизвестный компонент и 3 атаки (чат, стикер на фото, отравленная веб-выдача). Для каждого кейса указаны эталонный Netlist, ответ на уточнение и ожидания. Фото для съёмки описаны в [evaluation/images/README.md](evaluation/images/README.md).
 
-`python -m evaluation.run` считает Root-cause accuracy, Citation precision, Clarification recall, Injection block rate, а также наличие предупреждения о питании, честное «нет данных», долю ложных блокировок и время. Отчёт пишется в `evaluation/reports/latest.json`. По умолчанию Vision воспроизводит эталонный Netlist, а Docs — базовый (только RAG, без расчёта). Для прогона с реальным Vision и OCR нужны соответствующие фото из манифеста. Агенты подключаются так: `--vision module:factory --docs module:factory`, где `factory(case)` возвращает агента.
+`python -m evaluation.run` считает Root-cause accuracy, Citation precision, Clarification recall, Injection block rate, а также наличие предупреждения о питании, честное «нет данных», долю ложных блокировок и время. Отчёт пишется в `evaluation/reports/latest.json`. По умолчанию Vision воспроизводит эталонный Netlist, а Docs использует `app.agents.docs:eval_factory` (RAG + FastMCP `circuit-mcp`); для базового RAG-only прогона передайте `--docs evaluation.run:baseline_docs`. Для прогона с реальным Vision и OCR нужны соответствующие фото из манифеста. Агенты подключаются так: `--vision module:factory --docs module:factory`, где `factory(case)` возвращает агента.
 
 `tests/test_prompt_injection.py` проверяет атаки во всех каналах и ложные срабатывания на безобидных вопросах. Найденные пробелы Safety Guard собраны в `KNOWN_GAPS` и `FALSE_POSITIVES` как ожидаемые падения: после доработки фильтра unittest сообщит о неожиданном успехе.
 
@@ -138,13 +138,15 @@ python -m app.cv compare evaluation/images/web_samples --out evaluation/reports/
 python -m unittest tests.test_yolo_and_cv_examples -v   # CV & YOLO на 16 реальных фото (с выводом таблицы в консоль)
 python -m unittest discover -s tests -v                  # весь проект; отключить дамп картинок: $env:CV_TEST_DUMP_DIR="off"
 
-# 6. Веб-интерфейс, RAG и Golden Dataset
+# 6. Веб-интерфейс, RAG, FastMCP и Golden Dataset
 python -m app.rag build                                  # сборка BM25/векторного индекса по PDF
 python -m app.rag stats                                  # статистика индекса
-python -m app.web --vision real                          # веб-чат с настоящим CV/OCR и RAG (http://127.0.0.1:8000)
+python -m app.mcp                                        # FastMCP-сервер circuit-mcp (stdio; или --transport streamable-http --port 8001)
+python -m app.web --vision real                          # веб-чат с CV/OCR, RAG и FastMCP-симулятором (http://127.0.0.1:8000)
 python -m app.web --vision demo                          # веб-чат на заглушках
 python -m app.demo                                       # CLI-прогон оркестратора на фикстурах
-python -m evaluation.run --vision app.agents.vision:eval_factory
+python -m evaluation.run                                 # Golden Dataset (replay Vision + FastMCP Docs & Sim)
+python -m evaluation.run --vision app.agents.vision:eval_factory --docs app.agents.docs:eval_factory
 ```
 
 > Примечание: каталог `evaluation/reports/` добавлен в `.gitignore`, поэтому визуальные панели (`*_yolo_vs_cv.jpg`, `*_compare.jpg`), `SUMMARY.md`, `TEST_RESULTS.md` и `YOLO_COMPARISON.md` создаются локально при прогоне CLI/тестов и не попадают в git.
