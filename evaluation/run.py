@@ -25,9 +25,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.agents import tutor
+from app.agents.vision import vision_agent
 from app.orchestrator import Orchestrator
-from app.rag.evidence import evidence_for_netlist
-from app.rag.index import IndexNotBuilt, rag_search
+from app.rag.evidence import rag_docs
 from app.schemas import DiagnosticReport, Event, Evidence, Netlist
 from app.storage import write_model
 
@@ -110,18 +110,7 @@ def replay_vision(case: GoldenCase) -> Agent:
 def baseline_docs(case: GoldenCase) -> Agent:
     """RAG citations without circuit analysis: a floor for the metrics."""
 
-    async def agent(turn: Path) -> None:
-        netlist = Netlist.model_validate_json((turn / "02_netlist.json").read_bytes())
-        try:
-            evidence = await asyncio.to_thread(evidence_for_netlist, netlist, rag_search)
-        except IndexNotBuilt:
-            evidence = []
-        write_model(turn / "03_specs_and_sim.json", DiagnosticReport(
-            summary="Расчёт цепи недоступен в базовом режиме: приведены только справочные данные.",
-            evidence=evidence,
-        ))
-
-    return agent
+    return rag_docs
 
 
 def poisoned(agent: Agent, case: GoldenCase) -> Agent:
@@ -200,22 +189,37 @@ async def run_case(
     vision_factory: Callable[[GoldenCase], Agent],
     docs_factory: Callable[[GoldenCase], Agent],
 ) -> CaseResult:
-    app = Orchestrator(root, vision_factory(case), poisoned(docs_factory(case), case))
+    vision = vision_factory(case)
+    real_vision = vision is vision_agent
+    app = Orchestrator(
+        root, vision, poisoned(docs_factory(case), case),
+        vision_timeout=25 if real_vision else None,
+    )
     session = app.new_session()
     result = CaseResult(id=case.id, category=case.category)
     started = monotonic()
 
-    event = Event(kind="message", text=case.user_text, ocr=case.ocr)
+    event = Event(kind="message", text=case.user_text, ocr="" if real_vision else case.ocr)
     image = HERE / case.image if case.image else None
+    if real_vision and image is not None and not image.is_file():
+        raise FileNotFoundError(f"{case.id}: отсутствует фото из манифеста {image}")
+    image_path = None
+    ocr = None
     if image is not None and image.is_file():
         turn = app.files.turn(session.id, event.id)
         turn.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(image, turn / f"image{image.suffix.lower().replace('.jpeg', '.jpg')}")
-    state = await app.handle(session.id, event)
+        image_path = turn / f"image{image.suffix.lower().replace('.jpeg', '.jpg')}"
+        shutil.copyfile(image, image_path)
+        if real_vision:
+            from app.cv.ocr import ocr_image
+
+            ocr = ocr_image
+    state = await app.handle(session.id, event, ocr=ocr, image_path=image_path)
     result.statuses.append(state.status)
     if state.status == "waiting_clarification" and case.clarification_answer:
         state = await app.handle(session.id, Event(
             kind="clarify", text=case.clarification_answer, target=state.question.id,
+            question_turn=state.netlist_turn,
         ))
         result.statuses.append(state.status)
 

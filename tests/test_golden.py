@@ -3,6 +3,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
+from app.agents.vision import eval_factory
 from app.schemas import DiagnosticReport, Evidence, Netlist
 from app.storage import write_model
 from evaluation.run import GoldenCase, evaluate, load_cases
@@ -50,6 +51,11 @@ class GoldenDatasetTest(unittest.TestCase):
 
 
 class GoldenRunnerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_real_vision_requires_the_declared_photo(self):
+        case = load_cases()[0].model_copy(update={"image": "missing-golden-photo.jpg"})
+        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(FileNotFoundError, case.id):
+            await evaluate([case], Path(root), vision_factory=eval_factory)
+
     async def test_oracle_pipeline_scores_full_marks(self):
         with tempfile.TemporaryDirectory() as root:
             results, summary = await evaluate(load_cases(), Path(root), docs_factory=oracle_docs)

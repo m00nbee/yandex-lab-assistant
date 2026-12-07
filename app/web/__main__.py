@@ -1,20 +1,20 @@
-"""python -m app.web: local chat with real CV/OCR Vision + RAG (and demo fallback/Docs fixture).
+"""python -m app.web: local chat with real CV/OCR Vision + RAG (and an explicit fixture-based demo).
 
 Pass `--vision demo` to use fixture_vision instead of the real CV pipeline.
 """
 
 import argparse
+import os
+from functools import partial
 from pathlib import Path
 
 import uvicorn
 
 from ..agents.vision import vision_agent
-from ..cv.config import load_config
-from ..cv.ocr import ocr_image
 from ..demo import fixture_docs, fixture_vision
 from ..orchestrator import Orchestrator
-from ..rag.evidence import with_rag_evidence
-from ..rag.index import ROOT
+from ..rag.evidence import rag_docs, with_rag_evidence
+from ..rag.index import ROOT, rag_search
 from .server import create_app
 
 
@@ -26,24 +26,32 @@ def main() -> None:
     parser.add_argument("--vision", choices=["real", "demo"], default="real")
     args = parser.parse_args()
 
-    cfg = load_config()
+    index_dir = Path(os.environ.get("RAG_INDEX_DIR", args.root / "data/rag_index"))
+    search = partial(rag_search, index_dir=index_dir)
     if args.vision == "demo":
+        docs = with_rag_evidence(fixture_docs, search)
         vision = fixture_vision
         ocr = None
         notice = "Демо-режим: Vision и Docs — тестовые заглушки, RAG — настоящий."
     else:
+        from ..cv.config import load_config
+        from ..cv.ocr import ocr_image
+
+        cfg = load_config()
+        docs = partial(rag_docs, search=search)
         vision = vision_agent
         ocr = ocr_image
         vlm_state = f"VLM ({cfg.vlm_model})" if cfg.has_vlm else "локальный CV (без ключа VLM)"
-        notice = f"CV: YOLO+OpenCV+{vlm_state}, OCR и RAG — настоящие; Docs — тестовая заглушка."
+        notice = f"CV: YOLO+OpenCV+{vlm_state}, OCR и поиск по даташитам. Расчёт цепи пока недоступен."
 
     orchestrator = Orchestrator(
-        args.root, vision, with_rag_evidence(fixture_docs),
+        args.root, vision, docs,
         vision_timeout=25 if args.vision == "real" else None,
     )
     app = create_app(
         orchestrator,
         docs_dir=args.root / "data/docs",
+        index_dir=index_dir,
         ocr=ocr,
         notice=notice,
     )

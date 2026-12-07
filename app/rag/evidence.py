@@ -49,19 +49,32 @@ def evidence_for_netlist(
     return evidence
 
 
+async def _turn_evidence(turn: Path, search: Search) -> list[Evidence]:
+    netlist = Netlist.model_validate_json((turn / "02_netlist.json").read_bytes())
+    try:
+        return await asyncio.to_thread(evidence_for_netlist, netlist, search)
+    except IndexNotBuilt:
+        return []
+
+
+async def rag_docs(turn: Path, *, search: Search = rag_search) -> None:
+    evidence = await _turn_evidence(turn, search)
+    if evidence:
+        summary = "Расчёт цепи недоступен. Ниже приведены ссылки на даташиты."
+    else:
+        summary = "Расчёт цепи недоступен. Не удалось найти справочные данные по компонентам в локальной базе."
+    write_model(turn / "03_specs_and_sim.json", DiagnosticReport(summary=summary, evidence=evidence))
+
+
 def with_rag_evidence(agent: DocsAgent, search: Search = rag_search) -> DocsAgent:
     """Run a Docs adapter, then append RAG citations for the netlist components."""
 
     async def wrapped(turn: Path) -> None:
         await agent(turn)
-        netlist = Netlist.model_validate_json((turn / "02_netlist.json").read_bytes())
         report = DiagnosticReport.model_validate_json(
             (turn / "03_specs_and_sim.json").read_bytes()
         )
-        try:
-            found = await asyncio.to_thread(evidence_for_netlist, netlist, search)
-        except IndexNotBuilt:
-            found = []
+        found = await _turn_evidence(turn, search)
         known = {(item.source, item.page) for item in report.evidence}
         report.evidence.extend(item for item in found if (item.source, item.page) not in known)
         write_model(turn / "03_specs_and_sim.json", report)

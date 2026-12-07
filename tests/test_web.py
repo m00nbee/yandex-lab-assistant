@@ -2,6 +2,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 
 import pymupdf
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.demo import fixture_docs, fixture_vision
 from app.orchestrator import Orchestrator
-from app.rag.evidence import with_rag_evidence
+from app.rag.evidence import rag_docs, with_rag_evidence
 from app.rag.index import RagIndex, build_index
 from app.schemas import MAX_PROFILE_ITEMS, DiagnosticReport, Evidence
 from app.storage import write_model
@@ -57,6 +58,16 @@ class WebTest(unittest.TestCase):
         self.assertIn("AI-Лаборант", response.text)
         self.assertIn("default-src 'self'", response.headers["content-security-policy"])
         self.assertEqual(self.client.get("/static/app.js").status_code, 200)
+
+    def test_rag_only_report_returns_citations_without_a_fixture_diagnosis(self):
+        self.client = self.make_client(partial(rag_docs, search=RagIndex(self.index_dir).search))
+        session_id = self.new_session()
+        self.send(session_id, "Светодиод не горит")
+        body = self.send(session_id, "да").json()
+        self.assertEqual(body["state"]["status"], "done")
+        self.assertEqual(body["state"]["pending"], [])
+        self.assertIn("Расчёт цепи недоступен", body["messages"][1]["text"])
+        self.assertEqual(body["messages"][1]["sources"][0]["url"], "/files/docs/led.pdf#page=1")
 
     def test_full_dialog_with_photo_sources_and_confirmations(self):
         session_id = self.new_session()
