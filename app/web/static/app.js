@@ -224,6 +224,13 @@ function addMessage(message) {
     // A late-loading photo pushes the journal down: keep the latest entry in view.
     img.addEventListener("load", scrollToBottom, { once: true });
     body.append(img);
+    if (message.annotated) {
+      const link = el("a", "note", "Открыть фото с обозначениями деталей");
+      link.href = img.src + "?annotated=true";
+      link.target = "_blank";
+      link.rel = "noopener";
+      body.append(link);
+    }
   }
   if (message.kit_item) body.append(el("p", "note", `Деталь для набора: ${message.kit_item}`));
   if (sources.length) {

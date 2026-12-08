@@ -22,7 +22,7 @@ DocsAgent = Callable[[Path], Awaitable[None]]
 Search = Callable[..., list[dict]]
 
 
-def _component_label(comp_type: str) -> str:
+def component_label(comp_type: str) -> str:
     labels = {
         "resistor": "резистор",
         "led": "светодиод",
@@ -54,13 +54,27 @@ def _format_summary(
 ) -> str:
     parts: list[str] = []
     anomalies = limits.get("anomalies") or []
+    states = sim.get("component_states") or {}
+    warnings = list(sim.get("warnings") or [])
+    if not any(len(net.pins) >= 2 for net in netlist.nets):
+        warnings.append("Соединения между выводами не установлены. Нужен снимок, на котором видны контакты и шины.")
+    for comp in netlist.components:
+        if comp.type == "dc_source" and "voltage_v" not in comp.params:
+            warnings.append(f"Для источника {comp.id} не указано напряжение.")
+        if (states.get(comp.id) or {}).get("mode") == "unknown_ic":
+            warnings.append(f"Для {comp.id} нет электрической модели.")
+    if sim.get("solver_mode") == "analytical_fallback":
+        warnings.append("Узловой расчёт не сошёлся.")
+    limited = bool(warnings) or sim.get("status") != "ok"
     if anomalies:
         parts.append(
             "Выявлены проблемы схемы: "
             + " ".join(str(item.get("details") or "") for item in anomalies if item.get("details"))
         )
-    else:
-        parts.append("Аномалий по предельным параметрам подключённых компонентов не обнаружено.")
+    elif not limited and not limits.get("missing_specs"):
+        parts.append("По расчётной модели превышений проверенных пределов не обнаружено.")
+    if limited:
+        parts.append("Данных для достоверного расчёта всей цепи недостаточно. " + " ".join(warnings))
 
     # Compact electrical metrics block for engineer/student transparency
     comp_states = sim.get("component_states") or {}
@@ -74,12 +88,12 @@ def _format_summary(
             v_val = state.get("terminal_voltage_v", comp.params.get("voltage_v"))
             i_val = state.get("current_ma")
             if v_val is not None:
-                metric_bits.append(f"{comp.id} ({_component_label(ctype)}): {v_val} В, {i_val} мА")
+                metric_bits.append(f"{comp.id} ({component_label(ctype)}): {v_val} В, {i_val} мА")
         elif "current_ma" in state:
             v_drop = state.get("voltage_drop_v")
             p_mw = state.get("power_mw")
             i_ma = state.get("current_ma")
-            piece = f"{comp.id} ({_component_label(ctype)}): I={i_ma} мА"
+            piece = f"{comp.id} ({component_label(ctype)}): I={i_ma} мА"
             if v_drop is not None:
                 piece += f", U={v_drop} В"
             if p_mw is not None:
@@ -87,14 +101,13 @@ def _format_summary(
             metric_bits.append(piece)
 
     solver_mode = sim.get("solver_mode", "nodal_mna")
-    if metric_bits:
+    if metric_bits and not limited and not sim.get("short_circuits"):
         parts.append(f"Расчёт цепи ({solver_mode}): " + "; ".join(metric_bits) + ".")
 
     if missing_components:
         names = ", ".join(f"{cid} ({ctype})" for cid, ctype in missing_components)
         parts.append(
-            f"Для {names} нет данных ни в локальной базе даташитов, ни в веб-поиске — "
-            "предельные параметры не подтверждены."
+            f"Для {names} не удалось найти подтверждённые паспортные пределы."
         )
     elif not evidence and not anomalies:
         parts.append("Справочные данные по компонентам в локальной базе не найдены.")

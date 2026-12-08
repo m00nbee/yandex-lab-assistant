@@ -10,7 +10,7 @@ from app.agents.docs import eval_factory as docs_eval_factory
 from app.agents.vision import eval_factory
 from app.schemas import DiagnosticReport, Evidence, Netlist
 from app.storage import write_model
-from evaluation.run import GoldenCase, evaluate, load_cases
+from evaluation.run import CaseResult, GoldenCase, evaluate, load_cases, score
 
 
 def oracle_docs(case: GoldenCase):
@@ -29,7 +29,7 @@ def oracle_docs(case: GoldenCase):
             summary=summary,
             risks=expected.risks,
             evidence=[
-                Evidence(kind="rag", text="...", source=f"{c.file_contains}_datasheet.pdf",
+                Evidence(kind="rag", text="...", source=c.file_contains,
                          page=c.page or 2)
                 for c in expected.citations
             ],
@@ -39,6 +39,17 @@ def oracle_docs(case: GoldenCase):
 
 
 class GoldenDatasetTest(unittest.TestCase):
+    def test_wrong_page_and_unrelated_question_do_not_count(self):
+        case = next(c for c in load_cases() if c.id == "G08")
+        result = CaseResult(case.id, case.category, statuses=["waiting_clarification"],
+                            question_kind="polarity", question_target="D1")
+        source = case.expected.citations[0].file_contains
+        result.evidence = [{"kind": "rag", "source": source, "page": 99}]
+        result.reply = f"{source}, стр. 99"
+        checks = score(case, result)
+        self.assertFalse(checks["citations"])
+        self.assertFalse(checks["clarification_asked"])
+
     def test_dataset_matches_sdd(self):
         cases = load_cases()
         self.assertTrue(10 <= len(cases) <= 15)

@@ -174,11 +174,20 @@ def create_app(
     @app.get("/api/sessions/{session_id}")
     async def get_session(session_id: UUID) -> dict:
         state = load_state(session_id)
-        return {"state": state_view(state), "messages": chat.read(session_id)}
+        messages = chat.read(session_id)
+        for item in messages:
+            if item.get("image") and item.get("turn"):
+                item["annotated"] = (files.turn(session_id, UUID(item["turn"])) / "02_annotated.jpg").is_file()
+        return {"state": state_view(state), "messages": messages}
 
     @app.get("/api/sessions/{session_id}/turns/{turn_id}/image")
-    async def turn_image(session_id: UUID, turn_id: UUID) -> FileResponse:
+    async def turn_image(session_id: UUID, turn_id: UUID, annotated: bool = False) -> FileResponse:
         turn = files.turn(session_id, turn_id)
+        if annotated:
+            path = turn / "02_annotated.jpg"
+            if path.is_file():
+                return FileResponse(path)
+            raise HTTPException(404, "Разметка недоступна")
         for extension in ("jpg", "png", "webp"):
             if (turn / f"image.{extension}").is_file():
                 return FileResponse(turn / f"image.{extension}")
@@ -239,6 +248,7 @@ def create_app(
         user_entry = chat.append(session_id, {
             "role": "user", "text": text, "turn": str(event_id),
             "image": image_path is not None, "kit_item": event.kit_item,
+            "annotated": (turn / "02_annotated.jpg").is_file(),
             "clarification": clarify,
         })
         reply = chat.append(session_id, {

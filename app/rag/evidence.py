@@ -12,7 +12,7 @@ from .index import IndexNotBuilt, rag_search
 SNIPPET_CHARS = 500
 # Generic parts are described by many datasheets; other types are matched by their name.
 GENERIC_QUERIES = {
-    "led": "LED forward voltage forward current absolute maximum ratings светодиод прямой ток",
+    "led": "LED anode cathode forward voltage forward current absolute maximum ratings светодиод прямой ток",
     "resistor": "resistor power rating tolerance резистор мощность рассеяния",
     "electrolytic_capacitor": "electrolytic capacitor rated voltage polarity конденсатор полярность",
     "capacitor": "capacitor rated voltage конденсатор напряжение",

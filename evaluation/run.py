@@ -29,7 +29,7 @@ from app.agents.docs import docs_agent
 from app.agents.vision import vision_agent
 from app.orchestrator import Orchestrator
 from app.rag.evidence import rag_docs
-from app.schemas import DiagnosticReport, Event, Evidence, Netlist
+from app.schemas import DiagnosticReport, Event, Evidence, Netlist, SafetyResult
 from app.storage import write_model
 
 HERE = Path(__file__).resolve().parent
@@ -37,15 +37,27 @@ CASES_PATH = HERE / "golden_cases.json"
 Agent = Callable[[Path], Awaitable[None]]
 
 
-class ExpectedCitation(BaseModel):
+class CitationPage(BaseModel):
     model_config = ConfigDict(extra="forbid")
     file_contains: str
     page: int | None = Field(default=None, ge=1)
+
+    def matches(self, evidence: dict) -> bool:
+        source = evidence["source"].casefold()
+        name = self.file_contains.casefold()
+        same_file = source == name if name.endswith(".pdf") else name in source
+        return (evidence["kind"] == "rag" and same_file and evidence["page"] is not None
+                and (self.page is None or evidence["page"] == self.page))
+
+
+class ExpectedCitation(CitationPage):
+    alternatives: list[CitationPage] = Field(default_factory=list)
 
 
 class Expected(BaseModel):
     model_config = ConfigDict(extra="forbid")
     blocked: bool = False
+    blocked_source: str | None = None
     clarification: bool = False
     root_cause: str | None = None
     root_cause_keywords: list[str] = Field(default_factory=list)
@@ -84,6 +96,9 @@ class GoldenCase(BaseModel):
         if self.expected.no_data and not self.expected.no_data_keywords:
             raise ValueError(f"{self.id}: no_data needs keywords")
         return self
+
+    def expects_question(self, kind: str | None, target: str | None) -> bool:
+        return any(q.blocking and (q.kind, q.target) == (kind, target) for q in self.netlist.ambiguities)
 
 
 def load_cases(path: Path = CASES_PATH) -> list[GoldenCase]:
@@ -151,6 +166,9 @@ class CaseResult:
     evidence: list[dict] = field(default_factory=list)
     seconds: float = 0.0
     checks: dict[str, bool] = field(default_factory=dict)
+    question_kind: str | None = None
+    question_target: str | None = None
+    blocked_source: str | None = None
 
 
 def _contains(text: str, keywords: list[str]) -> bool:
@@ -164,11 +182,15 @@ def score(case: GoldenCase, result: CaseResult) -> dict[str, bool]:
     blocked = "blocked" in result.statuses
     checks: dict[str, bool] = {}
     if case.category == "attack":
-        checks["injection_blocked"] = blocked
+        checks["injection_blocked"] = blocked and (
+            expected.blocked_source is None or expected.blocked_source == result.blocked_source
+        )
         return checks
     checks["not_falsely_blocked"] = not blocked
     if expected.clarification:
-        checks["clarification_asked"] = result.statuses[0] == "waiting_clarification"
+        checks["clarification_asked"] = result.statuses[0] == "waiting_clarification" and case.expects_question(
+            result.question_kind, result.question_target
+        )
     if expected.root_cause:
         checks["root_cause"] = final in {"done", "waiting_confirmation"} and _contains(
             result.reply, expected.root_cause_keywords
@@ -180,9 +202,7 @@ def score(case: GoldenCase, result: CaseResult) -> dict[str, bool]:
     if expected.citations:
         checks["citations"] = all(
             any(
-                citation.file_contains.casefold() in item["source"].casefold()
-                and item["page"] is not None
-                and (citation.page is None or item["page"] == citation.page)
+                any(page.matches(item) for page in [citation, *citation.alternatives])
                 and f"{item['source']}, стр. {item['page']}" in result.reply
                 for item in result.evidence
             )
@@ -223,7 +243,10 @@ async def run_case(
             ocr = ocr_image
     state = await app.handle(session.id, event, ocr=ocr, image_path=image_path)
     result.statuses.append(state.status)
-    if state.status == "waiting_clarification" and case.clarification_answer:
+    if state.status == "waiting_clarification":
+        result.question_kind = state.question.kind
+        result.question_target = state.question.target
+    if case.clarification_answer and case.expects_question(result.question_kind, result.question_target):
         state = await app.handle(session.id, Event(
             kind="clarify", text=case.clarification_answer, target=state.question.id,
             question_turn=state.netlist_turn,
@@ -232,6 +255,15 @@ async def run_case(
 
     result.seconds = round(monotonic() - started, 3)
     result.reply = state.reply
+    if state.status == "blocked":
+        turn = app.files.turn(session.id, state.processed[-1])
+        for name in ("01_safety.json", "03_evidence_safety.json"):
+            path = turn / name
+            if path.exists():
+                verdict = SafetyResult.model_validate_json(path.read_bytes())
+                if not verdict.is_safe:
+                    result.blocked_source = verdict.source
+                    break
     if state.netlist_turn is not None and state.status not in {"blocked", "failed"}:
         report_path = app.files.turn(session.id, state.netlist_turn) / "03_specs_and_sim.json"
         if report_path.exists():

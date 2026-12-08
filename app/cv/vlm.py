@@ -327,12 +327,12 @@ def build_offline_netlist(
     voltage = _extract_voltage_from_text(user_text)
     detected_items = cv_summary.get("components") or []
     has_dc_source = any(item.get("type") == "dc_source" for item in detected_items)
-    if (voltage is not None or board_type == "breadboard") and not has_dc_source:
+    if voltage is not None and not has_dc_source:
         components.append(Component(
             id="V1",
             type="dc_source",
             pins=["+", "-"],
-            params={"voltage_v": voltage if voltage is not None else 5.0},
+            params={"voltage_v": voltage},
         ))
 
     text_res = _extract_resistance_from_text(user_text)
@@ -365,7 +365,7 @@ def build_offline_netlist(
         elif ctype == "wire":
             components.append(Component(id=cid, type="wire", pins=["1", "2"]))
         elif ctype == "dc_source":
-            src_params = {"voltage_v": voltage if voltage is not None else 5.0}
+            src_params = {"voltage_v": voltage} if voltage is not None else {}
             components.append(Component(id=cid, type="dc_source", pins=["+", "-"], params=src_params))
         else:
             components.append(Component(id=cid, type=ctype, pins=["1", "2"]))
@@ -682,6 +682,8 @@ def patch_netlist_deterministic(
     resolved = False
     if ambiguity.kind == "value" and comp is not None:
         ohms = _extract_resistance_from_text(answer_text)
+        if comp.type == "resistor" and re.fullmatch(r"[0-9]{1,12}(?:[.,][0-9]{1,6})?", text_cf):
+            ohms = float(text_cf.replace(",", "."))
         uf = _extract_capacitance_uf_from_text(answer_text)
         if ohms is not None and comp.type == "resistor":
             comp.params["resistance_ohm"] = ohms

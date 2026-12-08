@@ -200,6 +200,19 @@ class SimulatorAndLimitsSyncTest(unittest.TestCase):
 
 
 class FastMcpServerAndDocsAsyncTest(unittest.IsolatedAsyncioTestCase):
+    async def test_unrecognized_breadboard_does_not_report_normal_supply(self):
+        from app.cv.vlm import build_offline_netlist
+
+        netlist = build_offline_netlist({"board": {"board_type": "breadboard"}}, "")
+        self.assertFalse(any(c.type == "dc_source" for c in netlist.components))
+        with tempfile.TemporaryDirectory() as tmp:
+            turn = Path(tmp)
+            write_model(turn / "02_netlist.json", netlist)
+            await docs_agent(turn, allow_web_search=False)
+            report = DiagnosticReport.model_validate_json((turn / "03_specs_and_sim.json").read_bytes())
+        self.assertIn("Соединения между выводами не установлены", report.summary)
+        self.assertNotIn("превышений проверенных пределов не обнаружено", report.summary)
+
     async def test_fastmcp_registry_and_tool_calls(self):
         from app.mcp.server import call_mcp_tool, mcp
 

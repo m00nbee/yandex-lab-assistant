@@ -9,7 +9,7 @@ from typing import TypeVar
 from uuid import UUID, uuid4
 
 from .agents import safety, tutor
-from .agents.docs import DocsAgent
+from .agents.docs import DocsAgent, component_label
 from .agents.vision import VisionAgent
 from .schemas import DiagnosticReport, Event, Netlist, PendingAction, SessionState
 from .storage import Files, write_model, write_text
@@ -220,10 +220,24 @@ class Orchestrator:
         question = next((item for item in netlist.ambiguities if item.blocking), None)
         if question is not None:
             budget.start("tutor")
-            if not safety.inspect("agent_output", question.question).is_safe:
+            reply = question.question
+            if (turn / "02_annotated.jpg").is_file() and netlist.components:
+                parts = ", ".join(f"{c.id} — {component_label(c.type)}" for c in netlist.components)
+                reply = f"По фото распознаны: {parts}.\n\n{reply}"
+            elif event.kind == "clarify" and state.question and state.question.id == question.id:
+                if question.kind == "value" and any(
+                    c.id == question.target and c.type == "resistor" for c in netlist.components
+                ):
+                    reply = (f"Речь о детали {question.target}. Её положение можно посмотреть на фото с "
+                             "обозначениями, если оно доступно. Введите сопротивление в омах "
+                             "одним числом или пришлите крупный снимок цветовых полос.")
+                elif question.kind == "connection":
+                    reply = (f"По этому ответу соединение {question.target} определить не удалось. "
+                             "Пришлите крупный снимок, где видны вывод и оба конца провода.")
+            if not safety.inspect("agent_output", reply).is_safe:
                 self._block(state)
                 return
-            state.reply = tutor.run(turn, question.question)
+            state.reply = tutor.run(turn, reply)
             state.netlist_turn = event.id
             state.question = question
             state.kit_item_candidate = kit_item
