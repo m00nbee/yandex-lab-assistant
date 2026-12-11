@@ -452,12 +452,13 @@ def _post_chat_completion(
     messages: list[dict[str, Any]],
     *,
     use_json_schema: bool = True,
+    response_mode: str | None = None,
+    include_reasoning_effort: bool = True,
 ) -> dict[str, Any]:
     url = f"{config.vlm_base_url}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {config.vlm_api_key}",
-        "Content-Type": "application/json",
-    }
+    headers = {"Content-Type": "application/json"}
+    if config.vlm_api_key.strip():
+        headers["Authorization"] = f"Bearer {config.vlm_api_key}"
     body: dict[str, Any] = {
         "model": config.vlm_model,
         "temperature": 0.0,
@@ -480,12 +481,15 @@ def _post_chat_completion(
         headers["Authorization"] = f"Api-Key {config.vlm_api_key}"
         headers["OpenAI-Project"] = folder_id
         body["model"] = model
-        body["reasoning_effort"] = "none"
+        body["reasoning_effort"] = config.vlm_reasoning_effort or "none"
+    elif include_reasoning_effort and config.vlm_reasoning_effort:
+        body["reasoning_effort"] = config.vlm_reasoning_effort
     limit_field = (
         "max_tokens" if config.vlm_provider == "openai_compatible" else "max_completion_tokens"
     )
     body[limit_field] = config.vlm_max_completion_tokens
-    if use_json_schema:
+    mode = response_mode or ("json_schema" if use_json_schema else "json_object")
+    if mode == "json_schema":
         body["response_format"] = {
             "type": "json_schema",
             "json_schema": {
@@ -494,9 +498,20 @@ def _post_chat_completion(
                 "schema": _NETLIST_JSON_SCHEMA,
             },
         }
-    else:
+    elif mode == "json_object":
         body["response_format"] = {"type": "json_object"}
     return {"url": url, "headers": headers, "json": body}
+
+
+def _response_format_sequence(config: CvConfig) -> tuple[str, ...]:
+    fmt = config.vlm_response_format
+    if fmt == "json_schema":
+        return ("json_schema",)
+    if fmt == "json_object":
+        return ("json_object",)
+    if fmt == "none":
+        return ("none",)
+    return ("json_schema", "json_object", "none")
 
 
 async def _call_openai_compatible(
@@ -513,16 +528,25 @@ async def _call_openai_compatible(
     if stage_deadline is not None:
         # Leave time for Vision to write a blocking clarification before the stage is cancelled.
         deadline = min(deadline, stage_deadline - 0.1)
-    async with httpx.AsyncClient() as client:
-        for request_attempt, use_schema in enumerate((True, False), start=1):
+    modes = _response_format_sequence(config)
+    attempts = [(mode, True) for mode in modes]
+    if config.vlm_provider == "openai_compatible" and config.vlm_reasoning_effort:
+        attempts.append((modes[-1], False))
+    async with httpx.AsyncClient(verify=config.vlm_verify_ssl) as client:
+        for request_attempt, (response_mode, use_reasoning) in enumerate(attempts, start=1):
             started = monotonic()
             fields = {
                 "provider": config.vlm_provider,
                 "request_attempt": request_attempt,
-                "response_format": "json_schema" if use_schema else "json_object",
+                "response_format": response_mode,
             }
             try:
-                req = _post_chat_completion(config, messages, use_json_schema=use_schema)
+                req = _post_chat_completion(
+                    config,
+                    messages,
+                    response_mode=response_mode,
+                    include_reasoning_effort=use_reasoning,
+                )
             except VlmError as error:
                 if trace:
                     trace("failed", **fields, error_code=str(error), duration_ms=0)
@@ -558,7 +582,7 @@ async def _call_openai_compatible(
             if not resp.is_success:
                 code = {
                     400: "invalid_request", 401: "authentication", 403: "permission",
-                    404: "not_found", 429: "rate_limit",
+                    404: "not_found", 422: "unprocessable_entity", 429: "rate_limit",
                 }.get(status, "upstream_error")
                 try:
                     upstream_error = resp.json().get("error")
@@ -569,7 +593,7 @@ async def _call_openai_compatible(
                     "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
                 ):
                     code = "quota_exhausted"
-                if status == 400 and use_schema:
+                if status in (400, 422) and request_attempt < len(attempts):
                     if trace:
                         trace("format_fallback", **fields, error_code=code)
                     continue
@@ -751,5 +775,9 @@ async def patch_netlist_with_llm(
             ),
         },
     ]
-    raw = await _call_openai_compatible(config, messages, timeout=min(4.0, config.vlm_timeout_seconds))
+    raw = await _call_openai_compatible(
+        config,
+        messages,
+        timeout=min(config.vlm_clarify_timeout_seconds, config.vlm_timeout_seconds),
+    )
     return normalize_netlist_payload(raw)

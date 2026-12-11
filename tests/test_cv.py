@@ -641,6 +641,52 @@ class CvAsyncPipelineTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn(state.status, {"waiting_clarification", "done"})
 
+    async def test_custom_env_timeouts_allow_no_key_and_ssl_options(self):
+        import os
+        from app.cv.config import load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                "\n".join([
+                    "VLM_API_KEY=",
+                    "VLM_BASE_URL=https://192.168.2.239:8080/v1",
+                    "VLM_MODEL=qwen4-35b-a3b",
+                    "VLM_TIMEOUT_SECONDS=60.0",
+                    "VLM_CLARIFY_TIMEOUT_SECONDS=25.0",
+                    "VLM_MAX_COMPLETION_TOKENS=16384",
+                    "VLM_VERIFY_SSL=false",
+                    "VLM_RESPONSE_FORMAT=json_object",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                cfg = load_config(env_file=env_path)
+
+            self.assertTrue(cfg.has_vlm)
+            self.assertTrue(cfg.vlm_allow_no_key)
+            self.assertEqual(cfg.vlm_timeout_seconds, 60.0)
+            self.assertEqual(cfg.vlm_clarify_timeout_seconds, 25.0)
+            self.assertEqual(cfg.vlm_max_completion_tokens, 16384)
+            self.assertFalse(cfg.vlm_verify_ssl)
+            self.assertEqual(cfg.vlm_response_format, "json_object")
+            self.assertEqual(cfg.vlm_reasoning_effort, "none")
+            self.assertGreaterEqual(cfg.orch_vision_timeout_seconds, 75.0)
+            self.assertGreaterEqual(cfg.orch_turn_timeout_seconds, cfg.orch_vision_timeout_seconds)
+
+            content = Netlist(board_type="breadboard", components=[], nets=[]).model_dump_json()
+            post = AsyncMock(return_value=httpx.Response(
+                200, json={"choices": [{"message": {"content": content}}]}
+            ))
+            with patch("httpx.AsyncClient.post", new=post):
+                nl = await synthesize_netlist_vlm(cfg, b"jpg1", b"jpg2", {}, "Проверь", "")
+            self.assertEqual(nl.board_type, "breadboard")
+            req_kwargs = post.await_args.kwargs
+            self.assertNotIn("Authorization", req_kwargs["headers"])
+            self.assertEqual(req_kwargs["json"]["max_tokens"], 16384)
+            self.assertEqual(req_kwargs["json"]["response_format"], {"type": "json_object"})
+            self.assertEqual(req_kwargs["json"]["reasoning_effort"], "none")
+
 
 if __name__ == "__main__":
     unittest.main()

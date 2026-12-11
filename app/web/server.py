@@ -150,6 +150,10 @@ def create_app(
     async def config() -> dict:
         return {"notice": notice, "max_image_bytes": MAX_IMAGE_BYTES}
 
+    @app.get("/health")
+    async def health() -> dict:
+        return {"status": "ok"}
+
     @app.get("/api/sessions")
     async def list_sessions() -> list[dict]:
         sessions = []

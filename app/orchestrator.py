@@ -109,11 +109,11 @@ class Orchestrator:
 
     def __init__(
         self, root: Path, vision: VisionAgent, docs: DocsAgent,
-        *, call_timeout: float = 15, turn_timeout: float = 30,
-        clarification_timeout: float = 8, vision_timeout: float | None = None,
+        *, call_timeout: float = 60, turn_timeout: float = 90,
+        clarification_timeout: float = 20, vision_timeout: float | None = None,
     ) -> None:
-        if not (0 < call_timeout <= 15 and 0 < turn_timeout <= 30
-                and 0 < clarification_timeout <= 8
+        if not (0 < call_timeout <= 600 and 0 < turn_timeout <= 900
+                and 0 < clarification_timeout <= 300
                 and (vision_timeout is None or 0 < vision_timeout <= turn_timeout)):
             raise ValueError("Invalid time budgets")
         self.files = Files(root)

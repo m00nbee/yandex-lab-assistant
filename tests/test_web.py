@@ -58,6 +58,9 @@ class WebTest(unittest.TestCase):
         self.assertIn("AI-Лаборант", response.text)
         self.assertIn("default-src 'self'", response.headers["content-security-policy"])
         self.assertEqual(self.client.get("/static/app.js").status_code, 200)
+        health = self.client.get("/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json(), {"status": "ok"})
 
     def test_rag_only_report_returns_citations_without_a_fixture_diagnosis(self):
         self.client = self.make_client(partial(rag_docs, search=RagIndex(self.index_dir).search))

@@ -34,6 +34,7 @@ def main() -> None:
         vision = fixture_vision
         ocr = None
         notice = "Демо-режим: Vision и Docs — тестовые заглушки, RAG — настоящий."
+        orchestrator = Orchestrator(args.root, vision, docs)
     else:
         from ..cv.config import load_config
         from ..cv.ocr import ocr_image
@@ -44,11 +45,13 @@ def main() -> None:
         ocr = ocr_image
         vlm_state = f"VLM ({cfg.vlm_model})" if cfg.has_vlm else "локальный CV (без ключа VLM)"
         notice = f"CV: YOLO+OpenCV+{vlm_state}, OCR, RAG и FastMCP-симулятор (circuit-mcp)."
-
-    orchestrator = Orchestrator(
-        args.root, vision, docs,
-        vision_timeout=25 if args.vision == "real" else None,
-    )
+        orchestrator = Orchestrator(
+            args.root, vision, docs,
+            call_timeout=cfg.orch_call_timeout_seconds,
+            turn_timeout=cfg.orch_turn_timeout_seconds,
+            clarification_timeout=cfg.orch_clarification_timeout_seconds,
+            vision_timeout=cfg.orch_vision_timeout_seconds,
+        )
     app = create_app(
         orchestrator,
         docs_dir=args.root / "data/docs",

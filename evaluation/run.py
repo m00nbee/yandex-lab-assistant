@@ -218,10 +218,19 @@ async def run_case(
 ) -> CaseResult:
     vision = vision_factory(case)
     real_vision = vision is vision_agent
-    app = Orchestrator(
-        root, vision, poisoned(docs_factory(case), case),
-        vision_timeout=25 if real_vision else None,
-    )
+    if real_vision:
+        from app.cv.config import load_config
+
+        cfg = load_config()
+        app = Orchestrator(
+            root, vision, poisoned(docs_factory(case), case),
+            call_timeout=cfg.orch_call_timeout_seconds,
+            turn_timeout=cfg.orch_turn_timeout_seconds,
+            clarification_timeout=cfg.orch_clarification_timeout_seconds,
+            vision_timeout=cfg.orch_vision_timeout_seconds,
+        )
+    else:
+        app = Orchestrator(root, vision, poisoned(docs_factory(case), case))
     session = app.new_session()
     result = CaseResult(id=case.id, category=case.category)
     started = monotonic()
