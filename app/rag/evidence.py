@@ -7,6 +7,7 @@ from pathlib import Path
 from ..agents.docs import DocsAgent
 from ..schemas import DiagnosticReport, Evidence, Netlist
 from ..storage import write_model
+from ..telemetry import span
 from .index import IndexNotBuilt, rag_search
 
 SNIPPET_CHARS = 500
@@ -49,12 +50,19 @@ def evidence_for_netlist(
     return evidence
 
 
+async def lookup(netlist: Netlist, search: Search) -> list[Evidence]:
+    with span("rag", component_count=len(netlist.components)) as info:
+        try:
+            evidence = await asyncio.to_thread(evidence_for_netlist, netlist, search)
+        except IndexNotBuilt:
+            info["outcome"] = "index_missing"
+            return []
+        info["source_count"] = len(evidence)
+        return evidence
+
+
 async def _turn_evidence(turn: Path, search: Search) -> list[Evidence]:
-    netlist = Netlist.model_validate_json((turn / "02_netlist.json").read_bytes())
-    try:
-        return await asyncio.to_thread(evidence_for_netlist, netlist, search)
-    except IndexNotBuilt:
-        return []
+    return await lookup(Netlist.model_validate_json((turn / "02_netlist.json").read_bytes()), search)
 
 
 async def rag_docs(turn: Path, *, search: Search = rag_search) -> None:

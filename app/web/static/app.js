@@ -14,12 +14,14 @@ const STATUS = {
   waiting_confirmation: "ждёт подтверждения",
   blocked: "заблокировано",
   failed: "ошибка анализа",
+  limit_reached: "достигнут лимит диагностики",
 };
 const FLAGS = {
   waiting_clarification: "Уточняющий вопрос",
   waiting_confirmation: "Нужно подтверждение",
   blocked: "Заблокировано проверкой безопасности",
   failed: "Анализ не завершён",
+  limit_reached: "Проверка остановлена",
 };
 const EXAMPLES = [
   ["Светодиод не горит", "Питание 5 В, резистор 220 Ом, красный светодиод 5 мм."],
@@ -237,14 +239,30 @@ function addMessage(message) {
     body.append(footnotes(sources));
     renderSources(sources);
   }
+  const m = message.metrics;
+  if (m) {
+    const stats = [(m.duration_ms / 1000).toFixed(2) + " с"];
+    if (m.total_tokens != null) stats.push("Токены " + m.total_tokens);
+    if (m.max_tokens != null) stats.push("Бюджет диагностики " + m.diagnosis_tokens + "/" + m.max_tokens);
+    if (m.clarification_count) stats.push("Уточнения " + m.clarification_count + "/" + m.max_clarifications);
+    if (m.estimated_rub != null) stats.push("≈ " + m.estimated_rub.toFixed(4) + " ₽");
+    body.append(el("small", "note", stats.join(" · ")));
+  }
   $("messages").append(article);
   scrollToBottom();
 }
 
-function showBusy() {
+let hazardPattern, hazardWarning;
+
+function showBusy(text) {
   $("messages").querySelector(".start")?.remove();
   const [article, body] = entry("assistant");
   article.classList.add("pending-entry");
+  if (hazardPattern?.test(text)) {
+    const warning = el("strong", "", hazardWarning);
+    warning.setAttribute("role", "alert");
+    body.append(warning);
+  }
   const busy = el("p", "busy");
   busy.append(el("span", "led"),
     "Анализирую…");
@@ -384,7 +402,7 @@ async function send(event) {
   if (file) form.append("image", file);
   $("send").disabled = true;
   $("text").disabled = true;
-  showBusy();
+  showBusy(text);
   try {
     const result = await api(`/api/sessions/${sessionId}/messages`, { method: "POST", body: form });
     hideBusy();
@@ -535,6 +553,8 @@ async function init() {
   });
 
   const config = await api("/api/config");
+  hazardPattern = new RegExp(config.hazard_pattern, "iu");
+  hazardWarning = config.hazard_warning;
   if (config.notice) {
     $("notice").textContent = config.notice;
     $("notice").hidden = false;

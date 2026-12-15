@@ -69,6 +69,11 @@ class CvConfig:
     orch_vision_timeout_seconds: float = 60.0
     orch_turn_timeout_seconds: float = 90.0
     orch_clarification_timeout_seconds: float = 20.0
+    tutor_enabled: bool = True
+    diagnosis_max_tokens: int = 64000
+    max_clarifications: int = 4
+    tutor_model: str = ""
+    tutor_max_completion_tokens: int = 512
 
     @property
     def has_vlm(self) -> bool:
@@ -135,6 +140,11 @@ def load_config(env_file: Path | None = None) -> CvConfig:
         reasoning_effort = raw_effort.strip().casefold()
 
     return CvConfig(
+        diagnosis_max_tokens=_env_int("DIAGNOSIS_MAX_TOKENS", 64000),
+        max_clarifications=_env_int("MAX_CLARIFICATIONS", 4),
+        tutor_enabled=_env_bool("TUTOR_ENABLED", True),
+        tutor_model=os.getenv("TUTOR_MODEL", "").strip(),
+        tutor_max_completion_tokens=max(1, _env_int("TUTOR_MAX_COMPLETION_TOKENS", 512)),
         vlm_api_key=api_key,
         vlm_base_url=base_url,
         vlm_model=model,

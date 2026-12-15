@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "circuit-mcp": {
+      "type": "stdio",
+      "command": "C:/Users/arsen/miniconda3/envs/yandex-final-project/python.exe",
+      "args": ["-m", "app.mcp", "--transport", "stdio"],
+      "cwd": "C:/projects/yandex-final-project",
+      "disabled": false
+    }
+  }
+}

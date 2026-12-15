@@ -11,6 +11,7 @@ from pathlib import Path
 import uvicorn
 
 from ..agents.docs import docs_agent
+from ..agents.tutor import make_agent
 from ..agents.vision import vision_agent
 from ..demo import fixture_docs, fixture_vision
 from ..orchestrator import Orchestrator
@@ -26,6 +27,10 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--vision", choices=["real", "demo"], default="real")
     args = parser.parse_args()
+    from ..cv.config import load_config
+
+    cfg = load_config()
+    limits = dict(diagnosis_max_tokens=cfg.diagnosis_max_tokens, max_clarifications=cfg.max_clarifications)
 
     index_dir = Path(os.environ.get("RAG_INDEX_DIR", args.root / "data/rag_index"))
     search = partial(rag_search, index_dir=index_dir)
@@ -34,12 +39,10 @@ def main() -> None:
         vision = fixture_vision
         ocr = None
         notice = "Демо-режим: Vision и Docs — тестовые заглушки, RAG — настоящий."
-        orchestrator = Orchestrator(args.root, vision, docs)
+        orchestrator = Orchestrator(args.root, vision, docs, **limits)
     else:
-        from ..cv.config import load_config
         from ..cv.ocr import ocr_image
 
-        cfg = load_config()
         docs = partial(docs_agent, search=search)
         vision = vision_agent
         ocr = ocr_image
@@ -47,11 +50,14 @@ def main() -> None:
         notice = f"CV: YOLO+OpenCV+{vlm_state}, OCR, RAG и FastMCP-симулятор (circuit-mcp)."
         orchestrator = Orchestrator(
             args.root, vision, docs,
+            text_agent=make_agent(cfg),
+            **limits,
             call_timeout=cfg.orch_call_timeout_seconds,
             turn_timeout=cfg.orch_turn_timeout_seconds,
             clarification_timeout=cfg.orch_clarification_timeout_seconds,
             vision_timeout=cfg.orch_vision_timeout_seconds,
         )
+        notice += " Tutor: " + ((cfg.tutor_model or cfg.vlm_model) if orchestrator.text_agent else "локальный")
     app = create_app(
         orchestrator,
         docs_dir=args.root / "data/docs",

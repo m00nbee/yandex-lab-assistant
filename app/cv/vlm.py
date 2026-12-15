@@ -13,6 +13,7 @@ import httpx
 
 from ..agents import safety
 from ..schemas import Ambiguity, Component, Net, Netlist
+from ..telemetry import TokenLimitReached, cap_completion
 from .config import CvConfig
 
 _SYSTEM_PROMPT = """Ты — эксперт по анализу электронных схем (Vision & Topology Agent).
@@ -519,6 +520,7 @@ async def _call_openai_compatible(
     messages: list[dict[str, Any]],
     *,
     timeout: float,
+    text_only: bool = False,
 ) -> dict[str, Any]:
     from ..orchestrator import TransientAgentError, agent_deadline, agent_trace
 
@@ -528,7 +530,7 @@ async def _call_openai_compatible(
     if stage_deadline is not None:
         # Leave time for Vision to write a blocking clarification before the stage is cancelled.
         deadline = min(deadline, stage_deadline - 0.1)
-    modes = _response_format_sequence(config)
+    modes = ("none",) if text_only else _response_format_sequence(config)
     attempts = [(mode, True) for mode in modes]
     if config.vlm_provider == "openai_compatible" and config.vlm_reasoning_effort:
         attempts.append((modes[-1], False))
@@ -552,6 +554,12 @@ async def _call_openai_compatible(
                     trace("failed", **fields, error_code=str(error), duration_ms=0)
                 raise
             try:
+                reserved = cap_completion(messages, req["json"])
+            except TokenLimitReached:
+                if trace:
+                    trace("skipped", **fields, error_code="diagnosis_token_limit", duration_ms=0)
+                raise
+            try:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise TimeoutError
@@ -569,6 +577,7 @@ async def _call_openai_compatible(
                 if trace:
                     trace("transient_error" if code == "transport_error" else "failed",
                           **fields, error_code=code,
+                          reserved_tokens=reserved if code != "transport_error" else 0,
                           timeout_ms=max(0, round((deadline - started) * 1000)),
                           duration_ms=round((monotonic() - started) * 1000))
                 if isinstance(error, asyncio.CancelledError):
@@ -605,6 +614,7 @@ async def _call_openai_compatible(
                     raise TransientAgentError(message)
                 raise VlmError(message)
 
+            fields["reserved_tokens"] = reserved
             try:
                 data = resp.json()
                 usage = data.get("usage")
@@ -617,9 +627,9 @@ async def _call_openai_compatible(
                 if choice.get("finish_reason") == "length":
                     raise VlmError("completion_token_limit")
                 content = choice["message"]["content"]
-                if not isinstance(content, str):
+                if not isinstance(content, str) or not content.strip():
                     raise VlmError("invalid_response")
-                payload = json.loads(_strip_code_fences(content))
+                payload = {"text": content.strip()} if text_only else json.loads(_strip_code_fences(content))
                 if not isinstance(payload, dict):
                     raise VlmError("invalid_response")
             except (ValueError, KeyError, TypeError, IndexError, AttributeError, VlmError) as error:

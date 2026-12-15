@@ -7,6 +7,8 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
+from ..telemetry import span
+
 from .limits import apply_risks_to_report, check_limits as _check_limits_impl
 from .simulator import simulate_circuit as _simulate_circuit_impl
 from .web_search import search_web_datasheet as _search_web_datasheet_impl
@@ -83,8 +85,24 @@ def _unwrap_tool_result(raw: Any) -> dict[str, Any]:
 
 async def call_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """Invoke a registered tool through FastMCP's tool router and return its structured JSON dict."""
-    raw = await mcp.call_tool(name, arguments)
-    return _unwrap_tool_result(raw)
+    tool = name if name in {"simulate_circuit", "check_limits", "search_web_datasheet"} else "unknown"
+    metadata = {"argument_count": len(arguments)}
+    for arg, key in (("netlist_json", "components"), ("sim_results", "component_states")):
+        value = arguments.get(arg)
+        if isinstance(value, dict) and isinstance(value.get(key), (dict, list)):
+            metadata["component_count"] = len(value[key])
+    with span("mcp", tool=tool, **metadata) as info:
+        raw = await mcp.call_tool(name, arguments)
+        result = _unwrap_tool_result(raw)
+        status = result.get("status")
+        if status in ("error", "blocked", "unavailable", "ok", "not_found", "anomalies_found", "incomplete"):
+            info["result_status"] = status
+            if status in ("error", "blocked", "unavailable"):
+                info["outcome"] = status
+        for key in ("component_states", "anomalies", "results", "short_circuits", "warnings"):
+            if isinstance(result.get(key), (dict, list)):
+                info[key + "_count"] = len(result[key])
+        return result
 
 
 __all__ = [

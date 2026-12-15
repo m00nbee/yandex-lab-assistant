@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -9,17 +10,17 @@ from typing import TypeVar
 from uuid import UUID, uuid4
 
 from .agents import safety, tutor
-from .agents.docs import DocsAgent, component_label
+from .agents.docs import DocsAgent
 from .agents.vision import VisionAgent
-from .schemas import DiagnosticReport, Event, Netlist, PendingAction, SessionState
+from .schemas import DiagnosticReport, Event, Exchange, Netlist, PendingAction, SessionState
 from .storage import Files, write_model, write_text
+from .telemetry import TokenLimitReached, agent_trace, estimate_rub, token_budget
 
 
 class TransientAgentError(Exception):
     """Adapters may signal a retryable 429 or 5xx response."""
 
 
-agent_trace: ContextVar[Callable[..., None] | None] = ContextVar("agent_trace", default=None)
 agent_deadline: ContextVar[float | None] = ContextVar("agent_deadline", default=None)
 OcrAdapter = Callable[[Path], Awaitable[str]]
 T = TypeVar("T")
@@ -27,24 +28,49 @@ T = TypeVar("T")
 
 class TurnBudget:
     def __init__(
-        self, files: Files, session_id: UUID, event: Event, seconds: float,
-        call_timeout: float,
+        self, files: Files, state: SessionState, event: Event, seconds: float,
+        call_timeout: float, max_tokens: int,
     ) -> None:
         self.files = files
-        self.session_id = session_id
+        self.session_id = state.id
+        self.state = state
+        self.max_tokens = max_tokens
         self.event = event
         self.started = monotonic()
         self.deadline = self.started + seconds
         self.call_timeout = call_timeout
         self.steps = 0
         self.usage: dict[str, int] = {}
+        self.cost: float | None = 0.0
+        self.has_usage = False
 
-    def log_agent_request(self, outcome: str, **fields: object) -> None:
+    def remaining_tokens(self) -> int:
+        return max(0, self.max_tokens - self.state.diagnosis_tokens)
+
+    def log_agent_request(self, outcome: str, *, stage: str, **fields: object) -> None:
+        if stage in {"vlm", "tutor_llm"} and (
+            outcome == "finished" or "prompt_tokens" in fields or fields.get("http_status") == 200
+        ):
+            self.has_usage = True
+            if "total_tokens" not in fields and "prompt_tokens" in fields and "completion_tokens" in fields:
+                fields["total_tokens"] = fields["prompt_tokens"] + fields["completion_tokens"]
+            cost = estimate_rub(stage, fields)
+            if cost is not None:
+                fields["estimated_rub"] = cost
+            self.cost = self.cost + cost if self.cost is not None and cost is not None else None
+        if stage in {"vlm", "tutor_llm"}:
+            charge = fields.get("total_tokens")
+            if not isinstance(charge, int):
+                charge = fields.get("reserved_tokens", 0)
+                if charge:
+                    fields["estimated_usage"] = True
+            self.state.diagnosis_tokens += charge
+            fields["remaining_tokens"] = self.remaining_tokens()
         for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
             count = fields.get(key)
             if type(count) is int:
                 self.usage[key] = self.usage.get(key, 0) + count
-        self.log("vlm", outcome, **fields)
+        self.log(stage, outcome, **fields)
 
     def log(self, stage: str, outcome: str, **fields: object) -> None:
         self.files.trace(
@@ -73,15 +99,23 @@ class TurnBudget:
             if output is not None:
                 (argument / output).unlink(missing_ok=True)
             timeout = min(stage_timeout or self.call_timeout, self.deadline - monotonic())
-            trace_token = agent_trace.set(partial(self.log_agent_request, attempt=attempt + 1))
+            trace_token = agent_trace.set(partial(
+                self.log_agent_request, attempt=attempt + 1,
+                stage="tutor_llm" if stage == "tutor" else "vlm",
+            ))
             deadline_token = agent_deadline.set(monotonic() + timeout)
+            tokens = token_budget.set(self.remaining_tokens)
             try:
                 result = await asyncio.wait_for(agent(argument), timeout=timeout)
+            except TokenLimitReached:
+                self.log(stage, "skipped", reason="diagnosis_token_limit",
+                         duration_ms=round((monotonic() - started) * 1000))
+                raise
             except TransientAgentError:
                 self.log(stage, "transient_error", attempt=attempt + 1,
                          duration_ms=round((monotonic() - started) * 1000))
                 delay = 0.1 * 2**attempt
-                if attempt == 2 or self.deadline - monotonic() <= delay:
+                if stage == "tutor" or attempt == 2 or self.deadline - monotonic() <= delay:
                     raise
                 await asyncio.sleep(delay)
             except TimeoutError:
@@ -99,6 +133,7 @@ class TurnBudget:
                          duration_ms=round((monotonic() - started) * 1000))
                 return result
             finally:
+                token_budget.reset(tokens)
                 agent_deadline.reset(deadline_token)
                 agent_trace.reset(trace_token)
         raise RuntimeError("Agent retry loop finished without a result")
@@ -111,7 +146,13 @@ class Orchestrator:
         self, root: Path, vision: VisionAgent, docs: DocsAgent,
         *, call_timeout: float = 60, turn_timeout: float = 90,
         clarification_timeout: float = 20, vision_timeout: float | None = None,
+        text_agent: tutor.TextAgent | None = None,
+        diagnosis_max_tokens: int = 64000, max_clarifications: int = 4,
     ) -> None:
+        if diagnosis_max_tokens <= 0 or max_clarifications < 0:
+            raise ValueError("Invalid diagnosis limits")
+        self.diagnosis_max_tokens = diagnosis_max_tokens
+        self.max_clarifications = max_clarifications
         if not (0 < call_timeout <= 600 and 0 < turn_timeout <= 900
                 and 0 < clarification_timeout <= 300
                 and (vision_timeout is None or 0 < vision_timeout <= turn_timeout)):
@@ -119,6 +160,7 @@ class Orchestrator:
         self.files = Files(root)
         self.vision = vision
         self.docs = docs
+        self.text_agent = text_agent
         self.call_timeout = call_timeout
         self.turn_timeout = turn_timeout
         self.clarification_timeout = clarification_timeout
@@ -151,18 +193,28 @@ class Orchestrator:
             seconds = (
                 self.clarification_timeout if text_clarification else self.turn_timeout
             )
-            budget = TurnBudget(self.files, session_id, event, seconds, self.call_timeout)
+            budget = TurnBudget(self.files, state, event, seconds, self.call_timeout,
+                                self.diagnosis_max_tokens)
             previous_status = state.status
             if event.kind in {"approve", "reject"}:
-                self._resolve_action(state, event, budget)
+                try:
+                    self._resolve_action(state, event, budget)
+                except Exception as error:
+                    budget.log("confirmation", "failed", error_type=type(error).__name__)
+                    raise
                 write_model(turn / "input.json", event)
             else:
                 self._validate_message(state, event)
+                hazard = safety.has_hazard(event.text) or (event.kind == "clarify" and state.hazard)
+                if hazard:
+                    budget.log("hazard", "warning")
                 try:
                     if ocr is not None and image_path is not None:
                         recognized = await budget.call("ocr", ocr, image_path)
                         event = Event.model_validate({**event.model_dump(), "ocr": recognized})
-                    await self._analyze(state, event, turn, budget)
+                    await self._analyze(state, event, turn, budget, hazard)
+                except TokenLimitReached:
+                    self._stop(state, budget, "tokens")
                 except Exception as error:
                     budget.log("workflow", "failed", error_type=type(error).__name__)
                     state.status = "failed"
@@ -170,12 +222,27 @@ class Orchestrator:
                         state.reply = "Не удалось завершить анализ. Повторите текущий запрос."
                     else:
                         state.reply = "Не удалось завершить анализ. Ожидающее действие сохранено."
-            if event.kind in {"approve", "reject"} or state.status in {"blocked", "failed"}:
+                if state.status in {"blocked", "failed", "limit_reached"}:
+                    if hazard:
+                        state.reply = safety.HAZARD_WARNING + "\n\n" + state.reply
+                else:
+                    state.recent = [*state.recent[-3:], Exchange(
+                        user=event.text[:800], assistant=state.reply[:1000],
+                    )]
+            if event.kind in {"approve", "reject"} or state.status in {"blocked", "failed", "limit_reached"}:
                 write_text(turn / "04_final_reply.md", state.reply + "\n")
             state.processed.append(event.id)
+            state.metrics = {"duration_ms": round((monotonic() - budget.started) * 1000), **budget.usage}
+            state.metrics.update(diagnosis_tokens=state.diagnosis_tokens,
+                                 remaining_tokens=budget.remaining_tokens(),
+                                 max_tokens=self.diagnosis_max_tokens,
+                                 clarification_count=state.clarification_count,
+                                 max_clarifications=self.max_clarifications)
+            if budget.has_usage and budget.cost is not None:
+                state.metrics["estimated_rub"] = round(budget.cost, 8)
             self._save(state)
             budget.log("transition", state.status, previous_status=previous_status,
-                       duration_ms=round((monotonic() - budget.started) * 1000), **budget.usage)
+                       **state.metrics)
             return state
 
     @staticmethod
@@ -191,40 +258,64 @@ class Orchestrator:
             raise ValueError("Empty kit item")
 
     async def _analyze(
-        self, state: SessionState, event: Event, turn: Path, budget: TurnBudget
+        self, state: SessionState, event: Event, turn: Path, budget: TurnBudget, hazard: bool
     ) -> None:
-        budget.start("safety")
+        started = budget.start("safety")
         screening = safety.run(turn, [
             ("user_input", event.text),
             ("image_ocr", event.ocr),
             ("user_input", event.kit_item or ""),
         ])
         budget.log("safety", "passed" if screening.is_safe else "blocked",
-                   source=screening.source, threat_type=screening.threat_type)
+                   source=screening.source, threat_type=screening.threat_type,
+                   duration_ms=round((monotonic() - started) * 1000))
         if not screening.is_safe:
             self._block(state)
             return
 
         write_model(turn / "input.json", event)
+        # A question about a completed report must not erase pending approvals or rerun tools.
+        follow_up = (
+            self.text_agent is not None and event.kind == "message"
+            and state.status in {"done", "waiting_confirmation"} and state.netlist_turn is not None
+            and not event.kit_item and not any(turn.glob("image.*")) and not hazard
+            and re.match(r"^(?:а\s+)?(?:почему|объясни|поясни|что значит|что это|откуда|расскажи подробнее)\b",
+                         event.text.strip(), re.I) is not None
+        )
+        state.hazard = state.hazard if follow_up else hazard
+        if not follow_up and (event.kind == "message" or not state.symptom):
+            state.symptom = event.text
+        if not follow_up and event.kind == "message":
+            state.diagnosis_tokens = 0
+            state.clarification_count = 0
         if event.kind == "clarify" and state.netlist_turn is not None:
             previous = self.files.turn(state.id, state.netlist_turn) / "02_netlist.json"
             write_text(turn / "previous_netlist.json", previous.read_text(encoding="utf-8"))
-        await budget.call(
-            "vision", self.vision, turn, "02_netlist.json",
-            stage_timeout=self.vision_timeout,
-        )
+        if follow_up:
+            previous_turn = self.files.turn(state.id, state.netlist_turn)
+            for name in ("02_netlist.json", "03_specs_and_sim.json"):
+                write_text(turn / name, (previous_turn / name).read_text(encoding="utf-8"))
+            budget.log("report_context", "reused", source_turn=str(state.netlist_turn))
+        else:
+            await budget.call(
+                "vision", self.vision, turn, "02_netlist.json",
+                stage_timeout=self.vision_timeout,
+            )
         netlist = Netlist.model_validate_json((turn / "02_netlist.json").read_bytes())
+        if not safety.safe_data(netlist.model_dump()):
+            budget.log("netlist_safety", "blocked")
+            self._block(state)
+            return
         kit_item = event.kit_item
         if kit_item is None and event.kind == "clarify":
             kit_item = state.kit_item_candidate
         question = next((item for item in netlist.ambiguities if item.blocking), None)
         if question is not None:
-            budget.start("tutor")
+            if state.clarification_count >= self.max_clarifications:
+                self._stop(state, budget, "clarifications")
+                return
             reply = question.question
-            if (turn / "02_annotated.jpg").is_file() and netlist.components:
-                parts = ", ".join(f"{c.id} — {component_label(c.type)}" for c in netlist.components)
-                reply = f"По фото распознаны: {parts}.\n\n{reply}"
-            elif event.kind == "clarify" and state.question and state.question.id == question.id:
+            if event.kind == "clarify" and state.question and state.question.id == question.id:
                 if question.kind == "value" and any(
                     c.id == question.target and c.type == "resistor" for c in netlist.components
                 ):
@@ -234,10 +325,12 @@ class Orchestrator:
                 elif question.kind == "connection":
                     reply = (f"По этому ответу соединение {question.target} определить не удалось. "
                              "Пришлите крупный снимок, где видны вывод и оба конца провода.")
-            if not safety.inspect("agent_output", reply).is_safe:
+            if safety.unsafe_output(reply):
+                budget.log("question_safety", "blocked")
                 self._block(state)
                 return
-            state.reply = tutor.run(turn, reply)
+            state.reply = await self._reply(state, event, turn, budget, netlist, question=reply)
+            state.clarification_count += 1
             state.netlist_turn = event.id
             state.question = question
             state.kit_item_candidate = kit_item
@@ -245,11 +338,12 @@ class Orchestrator:
             state.status = "waiting_clarification"
             return
 
-        await budget.call("docs_sim", self.docs, turn, "03_specs_and_sim.json")
+        if not follow_up:
+            await budget.call("docs_sim", self.docs, turn, "03_specs_and_sim.json")
         report = DiagnosticReport.model_validate_json(
             (turn / "03_specs_and_sim.json").read_bytes()
         )
-        budget.start("evidence_safety")
+        started = budget.start("evidence_safety")
         sources = [("agent_output", report.summary)]
         for item in report.evidence:
             sources.extend([(item.kind, item.text), (item.kind, item.source)])
@@ -258,23 +352,73 @@ class Orchestrator:
         if unsafe is not None:
             write_model(turn / "03_evidence_safety.json", unsafe)
             budget.log("evidence_safety", "blocked", source=unsafe.source,
-                       threat_type=unsafe.threat_type)
+                       threat_type=unsafe.threat_type, duration_ms=round((monotonic() - started) * 1000))
             self._block(state)
             return
 
-        budget.start("tutor")
-        state.reply = tutor.run(turn)
+        budget.log("evidence_safety", "passed", duration_ms=round((monotonic() - started) * 1000))
+        state.reply = await self._reply(state, event, turn, budget, netlist, report=report,
+                                        follow_up=follow_up)
         state.netlist_turn = event.id
+        if follow_up:
+            return
         state.question = None
         state.kit_item_candidate = None
         state.pending = []
-        if report.risks:
+        if report.risks or state.hazard:
             state.pending.append(PendingAction(id=uuid4(), kind="confirm_power_off"))
         if kit_item:
             state.pending.append(PendingAction(
                 id=uuid4(), kind="save_kit_item", value=kit_item.strip()
             ))
         state.status = "waiting_confirmation" if state.pending else "done"
+
+    async def _reply(
+        self, state: SessionState, event: Event, turn: Path, budget: TurnBudget,
+        netlist: Netlist, question: str | None = None, report: DiagnosticReport | None = None,
+        follow_up: bool = False,
+    ) -> str:
+        agent = self.text_agent
+        explanation = ""
+        if agent is None or any(q.id == "Q_VLM_RETRY" for q in netlist.ambiguities):
+            started = budget.start("tutor")
+            budget.log("tutor", "local", duration_ms=round((monotonic() - started) * 1000))
+        else:
+            async def generate(_: Path) -> str:
+                data = tutor.context(state, event, self.files.profile(), netlist, question, report)
+                data["previous_report"] = follow_up
+                if len(str(data)) > 32000 or not safety.safe_data(data):
+                    budget.log("tutor_context", "blocked")
+                    raise ValueError("Invalid tutor context")
+                budget.log("tutor_context", "ready", history_pairs=len(state.recent),
+                           has_profile=any(data["profile"].values()), clarification=bool(question))
+                answer = (await agent(data)).strip()
+                if not answer or len(answer) > 2500 or safety.unsafe_output(answer):
+                    budget.log("tutor_safety", "blocked")
+                    raise ValueError("Unsafe tutor reply")
+                return answer
+
+            try:
+                if not budget.remaining_tokens():
+                    raise TokenLimitReached
+                explanation = await budget.call("tutor", generate, turn)
+            except TokenLimitReached:
+                budget.log("tutor", "fallback", reason="diagnosis_token_limit")
+                explanation = "Бюджет модели исчерпан. Показываю доступные данные без дополнительного объяснения."
+            except Exception as error:
+                budget.log("tutor", "fallback", error_type=type(error).__name__)
+        return tutor.run(turn, question, explanation, state.hazard, follow_up)
+
+    @staticmethod
+    def _stop(state: SessionState, budget: TurnBudget, reason: str) -> None:
+        budget.log("diagnosis_limit", "reached", reason=reason)
+        state.status = "limit_reached"
+        state.question = None
+        state.kit_item_candidate = None
+        state.netlist_turn = None
+        cause = "Достигнут лимит уточнений." if reason == "clarifications" else "Недостаточно токенов для анализа."
+        state.reply = (f"{cause} Данных для надёжной диагностики не хватает. "
+                       "Начните новую проверку с чётким фото сверху, описанием симптома и номиналами деталей.")
 
     @staticmethod
     def _block(state: SessionState) -> None:
@@ -285,7 +429,7 @@ class Orchestrator:
         action = next((item for item in state.pending if str(item.id) == event.target), None)
         if action is None:
             raise ValueError("No matching pending action")
-        budget.start("confirmation")
+        started = budget.start("confirmation")
         if event.kind == "approve":
             if action.kind == "save_kit_item" and action.value is not None:
                 self.files.add_kit_item(action.value)
@@ -298,4 +442,5 @@ class Orchestrator:
                 )
         state.pending.remove(action)
         state.status = "waiting_confirmation" if state.pending else "done"
-        budget.log("confirmation", event.kind, action_kind=action.kind)
+        budget.log("confirmation", event.kind, action_kind=action.kind,
+                   duration_ms=round((monotonic() - started) * 1000))

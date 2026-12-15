@@ -105,11 +105,16 @@ class Event(Contract):
     kit_item: str | None = Field(default=None, min_length=1, max_length=MAX_PROFILE_ITEM)
 
 
+class Exchange(Contract):
+    user: str
+    assistant: str
+
+
 class SessionState(Contract):
     id: UUID
     status: Literal[
         "ready", "waiting_clarification", "waiting_confirmation",
-        "done", "blocked", "failed"
+        "done", "blocked", "failed", "limit_reached"
     ] = "ready"
     reply: str = ""
     netlist_turn: UUID | None = None
@@ -117,3 +122,9 @@ class SessionState(Contract):
     kit_item_candidate: str | None = None
     pending: list[PendingAction] = Field(default_factory=list)
     processed: list[UUID] = Field(default_factory=list)
+    recent: list[Exchange] = Field(default_factory=list)
+    symptom: str = ""
+    hazard: bool = False
+    diagnosis_tokens: int = Field(default=0, ge=0)
+    clarification_count: int = Field(default=0, ge=0)
+    metrics: dict[str, int | float] = Field(default_factory=dict)

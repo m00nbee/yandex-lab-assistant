@@ -48,7 +48,7 @@ class Decision(BaseModel):
 
 
 class ChatLog:
-    """Visible dialog history in data/sessions/{id}/chat.jsonl (the state keeps only the last reply)."""
+    """Complete visible dialog history in data/sessions/{id}/chat.jsonl."""
 
     def __init__(self, orchestrator: Orchestrator) -> None:
         self.files = orchestrator.files
@@ -148,7 +148,8 @@ def create_app(
 
     @app.get("/api/config")
     async def config() -> dict:
-        return {"notice": notice, "max_image_bytes": MAX_IMAGE_BYTES}
+        return {"notice": notice, "max_image_bytes": MAX_IMAGE_BYTES,
+                "hazard_pattern": safety.HAZARD_PATTERN, "hazard_warning": safety.HAZARD_WARNING}
 
     @app.get("/health")
     async def health() -> dict:
@@ -259,6 +260,7 @@ def create_app(
             "role": "assistant", "text": state.reply, "turn": str(event_id),
             "status": state.status, "question": state.status == "waiting_clarification",
             "sources": sources_for(state, event_id),
+            "metrics": state.metrics,
         })
         return {"state": state_view(state), "messages": [user_entry, reply]}
 
@@ -294,6 +296,9 @@ def create_app(
     async def get_profile() -> UserProfile:
         return files.profile()
 
+    def trace_profile(outcome: str) -> None:
+        files.trace(time=datetime.now(timezone.utc).isoformat(), stage="profile", outcome=outcome)
+
     @app.put("/api/profile")
     async def put_profile(profile: UserProfile) -> UserProfile:
         def clean(values: list[str]) -> list[str]:
@@ -314,13 +319,16 @@ def create_app(
             raise HTTPException(400, f"Запись длиннее {MAX_PROFILE_ITEM} символов")
         # The profile is later read by the Tutor model: refuse to store an injection.
         if any(not safety.inspect("user_input", value).is_safe for value in values):
+            trace_profile("blocked")
             raise HTTPException(400, "Запись заблокирована проверкой безопасности")
         files.update_profile(profile)
+        trace_profile("updated")
         return profile
 
     @app.delete("/api/profile")
     async def clear_profile() -> UserProfile:
         files.clear_profile()
+        trace_profile("cleared")
         return files.profile()
 
     @app.get("/api/rag/stats")

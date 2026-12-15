@@ -9,9 +9,10 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
+from . import safety
 from ..mcp.limits import KNOWN_COMPONENT_SPECS, apply_risks_to_report
 from ..mcp.server import call_mcp_tool
-from ..rag.index import IndexNotBuilt, rag_search
+from ..rag.index import rag_search
 from ..schemas import DiagnosticReport, Evidence, Netlist
 from ..storage import write_model
 
@@ -123,15 +124,12 @@ async def docs_agent(
 ) -> None:
     """Analyze `02_netlist.json` via local RAG and `circuit-mcp` tools, writing `03_specs_and_sim.json`."""
     from ..orchestrator import agent_deadline
-    from ..rag.evidence import GENERIC_QUERIES, SKIPPED_TYPES, evidence_for_netlist
+    from ..rag.evidence import GENERIC_QUERIES, SKIPPED_TYPES, lookup
 
     netlist = Netlist.model_validate_json((turn / "02_netlist.json").read_bytes())
 
     # 1. Local RAG evidence lookup (exact file + page references)
-    try:
-        evidence = await asyncio.to_thread(evidence_for_netlist, netlist, search)
-    except IndexNotBuilt:
-        evidence = []
+    evidence = await lookup(netlist, search)
 
     matched_sources_text = " ".join(item.source.casefold() for item in evidence)
 
@@ -183,6 +181,8 @@ async def docs_agent(
 
     # 2. FastMCP physical simulation & limits checking
     sim_results = await call_mcp_tool("simulate_circuit", {"netlist_json": netlist.model_dump()})
+    if not safety.safe_data(sim_results):
+        raise ValueError("Unsafe simulation output")
     component_specs: dict[str, Any] = {}
     for comp in netlist.components:
         ctype = comp.type.casefold()
@@ -194,6 +194,8 @@ async def docs_agent(
         {"sim_results": sim_results, "component_specs": component_specs},
     )
 
+    if not safety.safe_data(limit_results):
+        raise ValueError("Unsafe limits output")
     summary = _format_summary(netlist, sim_results, limit_results, evidence, still_missing)
     report = DiagnosticReport(summary=summary, evidence=evidence, risks=[])
     report = apply_risks_to_report(report, limit_results)
