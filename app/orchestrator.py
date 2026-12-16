@@ -14,7 +14,7 @@ from .agents.docs import DocsAgent
 from .agents.vision import VisionAgent
 from .schemas import DiagnosticReport, Event, Exchange, Netlist, PendingAction, SessionState
 from .storage import Files, write_model, write_text
-from .telemetry import TokenLimitReached, agent_trace, estimate_rub, token_budget
+from .telemetry import TokenLimitReached, agent_trace, estimate_rub, report_stage, token_budget
 
 
 class TransientAgentError(Exception):
@@ -96,6 +96,7 @@ class TurnBudget:
     ) -> T:
         for attempt in range(3):
             started = self.start(stage)
+            report_stage(stage)
             if output is not None:
                 (argument / output).unlink(missing_ok=True)
             timeout = min(stage_timeout or self.call_timeout, self.deadline - monotonic())

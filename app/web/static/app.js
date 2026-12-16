@@ -254,7 +254,7 @@ function addMessage(message) {
 
 let hazardPattern, hazardWarning;
 
-function showBusy(text) {
+function showBusy(text, file, requestId) {
   $("messages").querySelector(".start")?.remove();
   const [article, body] = entry("assistant");
   article.classList.add("pending-entry");
@@ -264,15 +264,38 @@ function showBusy(text) {
     body.append(warning);
   }
   const busy = el("p", "busy");
-  busy.append(el("span", "led"),
-    "Анализирую…");
+  const label = el("span", "stage", file ? "Загружаю фото…" : "Отправляю сообщение…");
+  busy.setAttribute("role", "status");
+  busy.append(el("span", "spinner"), label);
   body.append(busy);
   $("messages").append(article);
   scrollToBottom();
-}
-
-function hideBusy() {
-  $("messages").querySelector(".pending-entry")?.remove();
+  const stages = {
+    processing: "Проверяю запрос…",
+    ocr: "Читаю надписи на фото…",
+    vision: file ? "Анализирую фото…" : questionTurn ? "Учитываю уточнение…" : "Разбираю описание схемы…",
+    vlm: "Проверяю соединения на фото…",
+    docs_sim: "Ищу данные в справочниках…",
+    web_search: "Ищу даташиты в интернете…",
+    simulation: "Рассчитываю параметры схемы…",
+    tutor: "Готовлю ответ…",
+  };
+  const path = `/api/sessions/${sessionId}/progress/${requestId}`;
+  let timer;
+  async function refresh() {
+    try {
+      const { stage } = await api(path, { cache: "no-store" });
+      if (stages[stage] && label.textContent !== stages[stage]) label.textContent = stages[stage];
+    } catch {
+      // The message request can still succeed if a progress check fails.
+    }
+    if (article.isConnected) timer = setTimeout(refresh, 500);
+  }
+  timer = setTimeout(refresh, 250);
+  return () => {
+    clearTimeout(timer);
+    article.remove();
+  };
 }
 
 function actionBox(action) {
@@ -361,7 +384,7 @@ async function loadSessions() {
 async function newSession() {
   const state = await api("/api/sessions", { method: "POST" });
   await openSession(state.id);
-  $("text").focus();
+  if (matchMedia("(pointer: fine)").matches) $("text").focus();
 }
 
 // ---- Composer ----
@@ -391,6 +414,7 @@ function onAttach() {
 
 async function send(event) {
   event.preventDefault();
+  if ($("send").disabled || !sessionId) return;
   showError();
   const text = $("text").value.trim();
   if (!text) return showError("Опишите симптом или ответьте на вопрос текстом.");
@@ -400,9 +424,14 @@ async function send(event) {
   if (questionTurn) form.append("question_turn", questionTurn);
   const file = $("image").files[0];
   if (file) form.append("image", file);
-  $("send").disabled = true;
-  $("text").disabled = true;
-  showBusy(text);
+  // getRandomValues also works when a phone opens the app over local HTTP.
+  const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
+  form.append("request_id", requestId);
+  const controls = [...$("composer").elements, $("new-session"), $("open-sidebar")];
+  controls.forEach(control => { control.disabled = true; });
+  $("sessions").inert = true;
+  const hideBusy = showBusy(text, file, requestId);
   try {
     const result = await api(`/api/sessions/${sessionId}/messages`, { method: "POST", body: form });
     hideBusy();
@@ -412,6 +441,7 @@ async function send(event) {
     $("text").value = "";
     $("kit-item").value = "";
     $("kit-row").hidden = true;
+    $("kit-toggle").setAttribute("aria-expanded", "false");
     clearAttachment();
     autosize();
     await loadSessions();
@@ -419,9 +449,9 @@ async function send(event) {
     hideBusy();
     showError(error.message);
   } finally {
-    $("send").disabled = false;
-    $("text").disabled = false;
-    $("text").focus();
+    controls.forEach(control => { control.disabled = false; });
+    $("sessions").inert = false;
+    if (matchMedia("(pointer: fine)").matches) $("text").focus();
   }
 }
 
@@ -510,6 +540,17 @@ function closeDrawers() {
 }
 
 async function init() {
+  // On iOS the keyboard shrinks the visual viewport but leaves 100dvh unchanged.
+  const viewport = window.visualViewport;
+  if (viewport && navigator.maxTouchPoints) {
+    const fitKeyboard = () => {
+      if (viewport.scale !== 1) return;
+      document.body.style.height = `${viewport.height}px`;
+      if (document.activeElement === $("text")) scrollToBottom();
+    };
+    viewport.addEventListener("resize", fitKeyboard);
+    fitKeyboard();
+  }
   document.querySelectorAll(".tabs button").forEach((button) => {
     button.addEventListener("click", () => selectTab(button.dataset.tab));
   });
@@ -525,6 +566,7 @@ async function init() {
   $("attachment-remove").addEventListener("click", clearAttachment);
   $("kit-toggle").addEventListener("click", () => {
     $("kit-row").hidden = !$("kit-row").hidden;
+    $("kit-toggle").setAttribute("aria-expanded", String(!$("kit-row").hidden));
     if (!$("kit-row").hidden) $("kit-item").focus();
   });
   $("new-session").addEventListener("click", newSession);
@@ -557,7 +599,9 @@ async function init() {
   hazardWarning = config.hazard_warning;
   if (config.notice) {
     $("notice").textContent = config.notice;
-    $("notice").hidden = false;
+    $("mode").hidden = false;
+    $("mode").open = !matchMedia("(max-width: 760px)").matches;
+    if (config.notice.startsWith("Демо")) $("mode").querySelector("summary").textContent = "Демо-режим";
   }
   await loadProfile();
   const sessions = await loadSessions();

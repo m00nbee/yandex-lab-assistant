@@ -9,6 +9,7 @@ from typing import Any
 from ..agents import safety
 from ..schemas import Ambiguity, Event, Netlist
 from ..storage import write_model
+from ..telemetry import report_stage
 from .analyzers import (
     analyze_capacitor_polarity,
     analyze_led_polarity,
@@ -292,6 +293,7 @@ async def build_netlist_from_image(
     ocr_context = safe_ocr_text.strip() or "\n".join(cv_summary.get("ocr_markings") or [])
     if cfg.has_vlm:
         try:
+            report_stage("vlm")
             return await synthesize_netlist_vlm(
                 cfg,
                 original_jpeg=original_jpeg,

@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from ..agents import safety
+from ..telemetry import progress_listener
 from ..orchestrator import OcrAdapter, Orchestrator
 from ..rag.index import IndexNotBuilt, load_index
 from ..schemas import (
@@ -198,6 +199,12 @@ def create_app(
                 return FileResponse(turn / f"image.{extension}")
         raise HTTPException(404, "Изображение не найдено")
 
+    active: dict[tuple[UUID, UUID], str] = {}
+
+    @app.get("/api/sessions/{session_id}/progress/{request_id}")
+    async def progress(session_id: UUID, request_id: UUID) -> dict:
+        return {"stage": active.get((session_id, request_id))}
+
     @app.post("/api/sessions/{session_id}/messages")
     async def send_message(
         session_id: UUID,
@@ -205,6 +212,7 @@ def create_app(
         kit_item: str = Form(""),
         question_turn: UUID | None = Form(None),
         image: UploadFile | None = File(None),
+        request_id: UUID | None = Form(None),
     ) -> dict:
         state = load_state(session_id)
         text = text.strip()
@@ -246,10 +254,23 @@ def create_app(
         except ValidationError as error:
             raise HTTPException(422, error.errors(include_url=False, include_context=False)) from None
 
+        key = (session_id, request_id or event_id)
+        if key in active:
+            raise HTTPException(409, "Запрос уже обрабатывается")
+        active[key] = "processing"
+
+        def update_stage(stage: str) -> None:
+            if key in active:
+                active[key] = stage
+
+        token = progress_listener.set(update_stage)
         try:
             state = await orchestrator.handle(session_id, event, ocr=ocr, image_path=image_path)
         except ValueError as error:
             raise HTTPException(409, str(error)) from None
+        finally:
+            progress_listener.reset(token)
+            active.pop(key, None)
         user_entry = chat.append(session_id, {
             "role": "user", "text": text, "turn": str(event_id),
             "image": image_path is not None, "kit_item": event.kit_item,

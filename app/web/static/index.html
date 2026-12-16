@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content, viewport-fit=cover">
   <title>AI-Лаборант</title>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/app.js" defer></script>
@@ -37,7 +37,10 @@
       <button id="open-panel" class="btn small panel-toggle">Источники</button>
     </header>
     <div class="rails" aria-hidden="true"></div>
-    <p id="notice" class="notice" role="status" hidden></p>
+    <details id="mode" hidden>
+      <summary>Режим работы</summary>
+      <p id="notice" class="notice"></p>
+    </details>
 
     <div id="messages" class="log" aria-live="polite"></div>
 
@@ -55,10 +58,12 @@
         placeholder="Опишите проблему"></textarea>
       <div class="composer-row">
         <label class="btn">
-          Фото платы
+          <span class="wide-label">Фото платы</span><span class="short-label">Фото</span>
           <input id="image" type="file" accept="image/jpeg,image/png,image/webp" hidden>
         </label>
-        <button id="kit-toggle" type="button" class="link">Добавить деталь в набор</button>
+        <button id="kit-toggle" type="button" class="link" aria-label="Добавить деталь в набор" aria-expanded="false">
+          <span class="wide-label">Добавить деталь в набор</span><span class="short-label">+ Деталь</span>
+        </button>
         <button id="send" type="submit" class="btn solid">Отправить</button>
       </div>
       <p id="error" class="error" hidden></p>

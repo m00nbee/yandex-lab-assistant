@@ -15,6 +15,7 @@ from ..mcp.server import call_mcp_tool
 from ..rag.index import rag_search
 from ..schemas import DiagnosticReport, Evidence, Netlist
 from ..storage import write_model
+from ..telemetry import report_stage
 
 # Read 02_netlist.json and write 03_specs_and_sim.json in the turn directory.
 # An adapter that sends evidence to a model must inspect it first.
@@ -153,6 +154,7 @@ async def docs_agent(
                 still_missing.append((cid, ctype))
                 continue
             try:
+                report_stage("web_search")
                 web_res = await asyncio.wait_for(
                     call_mcp_tool(
                         "search_web_datasheet",
@@ -180,6 +182,7 @@ async def docs_agent(
                 still_missing.append((cid, ctype))
 
     # 2. FastMCP physical simulation & limits checking
+    report_stage("simulation")
     sim_results = await call_mcp_tool("simulate_circuit", {"netlist_json": netlist.model_dump()})
     if not safety.safe_data(sim_results):
         raise ValueError("Unsafe simulation output")

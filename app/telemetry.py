@@ -9,6 +9,15 @@ from contextvars import ContextVar
 from time import monotonic
 
 agent_trace: ContextVar[Callable[..., None] | None] = ContextVar("agent_trace", default=None)
+progress_listener: ContextVar[Callable[[str], None] | None] = ContextVar("progress_listener", default=None)
+
+
+def report_stage(stage: str) -> None:
+    listener = progress_listener.get()
+    if listener:
+        listener(stage)
+
+
 token_budget: ContextVar[Callable[[], int] | None] = ContextVar("token_budget", default=None)
 
 
