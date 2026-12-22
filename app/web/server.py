@@ -151,6 +151,7 @@ def create_app(
             "question": state.question.question if state.question else None,
             "question_turn": str(state.netlist_turn) if state.question and state.netlist_turn else None,
             "pending": [action_view(action) for action in state.pending],
+            "readonly": session_owner(state.id) is None,
         }
 
     def source_url(kind: str, source: str, page: int | None) -> str | None:
@@ -268,6 +269,11 @@ def create_app(
         request_id: UUID | None = Form(None),
     ) -> dict:
         state = load_state(session_id, request)
+        if session_owner(session_id) is None:
+            raise HTTPException(
+                403,
+                "Это общий демо-диалог — только для просмотра. Создайте новый диалог, чтобы написать сообщение.",
+            )
         text = text.strip()
         if not text:
             raise HTTPException(400, "Опишите симптом или ответьте на вопрос текстом")
@@ -341,6 +347,11 @@ def create_app(
     @app.post("/api/sessions/{session_id}/actions/{action_id}")
     async def resolve_action(session_id: UUID, action_id: UUID, body: Decision, request: Request) -> dict:
         state = load_state(session_id, request)
+        if session_owner(session_id) is None:
+            raise HTTPException(
+                403,
+                "Это общий демо-диалог — только для просмотра. Создайте новый диалог.",
+            )
         action = next((item for item in state.pending if item.id == action_id), None)
         if action is None:
             raise HTTPException(409, "Действие уже обработано или не найдено")

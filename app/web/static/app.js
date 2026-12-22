@@ -323,7 +323,12 @@ function renderState(state, title) {
   if (last) state.pending.forEach((action) => last.append(actionBox(action)));
   scrollToBottom();
 
-  $("text").placeholder = state.question ? "Ваш ответ" : "Опишите проблему";
+  const readonly = Boolean(state.readonly);
+  [...$("composer").elements].forEach((control) => { control.disabled = readonly; });
+  $("composer").dataset.readonly = readonly ? "1" : "";
+  $("text").placeholder = readonly
+    ? "Демо-диалог (только просмотр) — создайте новый диалог"
+    : (state.question ? "Ваш ответ" : "Опишите проблему");
   if (title !== undefined) $("chat-title").textContent = title;
   const status = $("chat-status");
   status.replaceChildren();
@@ -449,9 +454,12 @@ async function send(event) {
     hideBusy();
     showError(error.message);
   } finally {
-    controls.forEach(control => { control.disabled = false; });
+    const readonly = $("composer").dataset.readonly === "1";
+    [...$("composer").elements].forEach(control => { control.disabled = readonly; });
+    $("new-session").disabled = false;
+    $("open-sidebar").disabled = false;
     $("sessions").inert = false;
-    if (matchMedia("(pointer: fine)").matches) $("text").focus();
+    if (!readonly && matchMedia("(pointer: fine)").matches) $("text").focus();
   }
 }
 

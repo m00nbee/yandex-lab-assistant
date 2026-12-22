@@ -299,6 +299,9 @@ class WebTest(unittest.TestCase):
         self.assertEqual(client_b.get(f"/api/sessions/{private_a}").status_code, 404)
         self.assertEqual(client_b.post(f"/api/sessions/{private_a}/messages", data={"text": "hi"}).status_code, 404)
         self.assertEqual(client_a.get(f"/api/sessions/{private_a}").status_code, 200)
+        self.assertTrue(client_a.get(f"/api/sessions/{shared.id}").json()["state"]["readonly"])
+        self.assertFalse(client_a.get(f"/api/sessions/{private_a}").json()["state"]["readonly"])
+        self.assertEqual(client_a.post(f"/api/sessions/{shared.id}/messages", data={"text": "hi"}).status_code, 403)
 
 
 if __name__ == "__main__":
