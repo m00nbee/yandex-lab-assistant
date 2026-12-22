@@ -12,7 +12,7 @@ from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
@@ -27,6 +27,8 @@ from ..schemas import (
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+CLIENT_COOKIE = "lab_client_id"
+CLIENT_COOKIE_MAX_AGE = 365 * 24 * 3600
 ACTION_LABELS = {
     "confirm_power_off": "Питание отключено, продолжить",
     "save_kit_item": "Сохранить в профиль",
@@ -94,7 +96,43 @@ def create_app(
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
-    def load_state(session_id: UUID) -> SessionState:
+    def get_client_id(request: Request) -> str | None:
+        raw = request.cookies.get(CLIENT_COOKIE)
+        if not raw:
+            return None
+        try:
+            return str(UUID(raw))
+        except ValueError:
+            return None
+
+    def set_client_cookie(response, request: Request, client_id: str) -> None:
+        is_https = request.headers.get("x-forwarded-proto") == "https" or request.url.scheme == "https"
+        response.set_cookie(
+            CLIENT_COOKIE,
+            client_id,
+            max_age=CLIENT_COOKIE_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+        )
+
+    def session_owner(session_id: UUID) -> str | None:
+        path = files.session(session_id) / "owner.txt"
+        if not path.is_file():
+            return None
+        owner = path.read_text(encoding="utf-8").strip()
+        return owner or None
+
+    def can_access_session(session_id: UUID, request: Request) -> bool:
+        owner = session_owner(session_id)
+        if owner is None:
+            return True
+        return owner == get_client_id(request)
+
+    def load_state(session_id: UUID, request: Request | None = None) -> SessionState:
+        if request is not None and not can_access_session(session_id, request):
+            raise HTTPException(404, "Диалог не найден")
         try:
             return orchestrator.get_session(session_id)
         except FileNotFoundError:
@@ -142,8 +180,11 @@ def create_app(
         ]
 
     @app.get("/")
-    async def index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+    async def index(request: Request) -> FileResponse:
+        response = FileResponse(STATIC_DIR / "index.html")
+        if get_client_id(request) is None:
+            set_client_cookie(response, request, str(uuid4()))
+        return response
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -157,11 +198,13 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/api/sessions")
-    async def list_sessions() -> list[dict]:
+    async def list_sessions(request: Request) -> list[dict]:
         sessions = []
         for state_path in (files.root / "data/sessions").glob("*/state.json"):
             try:
                 session_id = UUID(state_path.parent.name)
+                if not can_access_session(session_id, request):
+                    continue
                 state = orchestrator.get_session(session_id)
             except (ValueError, ValidationError):
                 continue
@@ -174,12 +217,17 @@ def create_app(
         return sorted(sessions, key=lambda item: item["updated"], reverse=True)
 
     @app.post("/api/sessions", status_code=201)
-    async def new_session() -> dict:
-        return state_view(orchestrator.new_session())
+    async def new_session(request: Request) -> JSONResponse:
+        client_id = get_client_id(request) or str(uuid4())
+        state = orchestrator.new_session()
+        (files.session(state.id) / "owner.txt").write_text(client_id, encoding="utf-8")
+        response = JSONResponse(state_view(state), status_code=201)
+        set_client_cookie(response, request, client_id)
+        return response
 
     @app.get("/api/sessions/{session_id}")
-    async def get_session(session_id: UUID) -> dict:
-        state = load_state(session_id)
+    async def get_session(session_id: UUID, request: Request) -> dict:
+        state = load_state(session_id, request)
         messages = chat.read(session_id)
         for item in messages:
             if item.get("image") and item.get("turn"):
@@ -187,7 +235,9 @@ def create_app(
         return {"state": state_view(state), "messages": messages}
 
     @app.get("/api/sessions/{session_id}/turns/{turn_id}/image")
-    async def turn_image(session_id: UUID, turn_id: UUID, annotated: bool = False) -> FileResponse:
+    async def turn_image(session_id: UUID, turn_id: UUID, request: Request, annotated: bool = False) -> FileResponse:
+        if not can_access_session(session_id, request):
+            raise HTTPException(404, "Диалог не найден")
         turn = files.turn(session_id, turn_id)
         if annotated:
             path = turn / "02_annotated.jpg"
@@ -202,19 +252,22 @@ def create_app(
     active: dict[tuple[UUID, UUID], str] = {}
 
     @app.get("/api/sessions/{session_id}/progress/{request_id}")
-    async def progress(session_id: UUID, request_id: UUID) -> dict:
+    async def progress(session_id: UUID, request_id: UUID, request: Request) -> dict:
+        if not can_access_session(session_id, request):
+            raise HTTPException(404, "Диалог не найден")
         return {"stage": active.get((session_id, request_id))}
 
     @app.post("/api/sessions/{session_id}/messages")
     async def send_message(
         session_id: UUID,
+        request: Request,
         text: str = Form(""),
         kit_item: str = Form(""),
         question_turn: UUID | None = Form(None),
         image: UploadFile | None = File(None),
         request_id: UUID | None = Form(None),
     ) -> dict:
-        state = load_state(session_id)
+        state = load_state(session_id, request)
         text = text.strip()
         if not text:
             raise HTTPException(400, "Опишите симптом или ответьте на вопрос текстом")
@@ -286,8 +339,8 @@ def create_app(
         return {"state": state_view(state), "messages": [user_entry, reply]}
 
     @app.post("/api/sessions/{session_id}/actions/{action_id}")
-    async def resolve_action(session_id: UUID, action_id: UUID, body: Decision) -> dict:
-        state = load_state(session_id)
+    async def resolve_action(session_id: UUID, action_id: UUID, body: Decision, request: Request) -> dict:
+        state = load_state(session_id, request)
         action = next((item for item in state.pending if item.id == action_id), None)
         if action is None:
             raise HTTPException(409, "Действие уже обработано или не найдено")

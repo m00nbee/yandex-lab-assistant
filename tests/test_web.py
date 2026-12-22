@@ -145,9 +145,11 @@ class WebTest(unittest.TestCase):
 
     def test_actions_resume_and_are_recorded_after_restart(self):
         session_id = self.new_session()
+        cookies = dict(self.client.cookies)
         self.send(session_id, "Светодиод не горит", kit_item="Красный LED")
         pending = self.send(session_id, "да").json()["state"]["pending"]
         self.client = self.make_client(fixture_docs)
+        self.client.cookies.update(cookies)
         path = f"/api/sessions/{session_id}"
         self.assertEqual(self.client.get(path).json()["state"]["pending"], pending)
         power, memory = pending
@@ -157,6 +159,7 @@ class WebTest(unittest.TestCase):
         action_url = f"{path}/actions/{memory['id']}"
         self.assertEqual(self.client.post(action_url, json={"decision": "approve"}).status_code, 200)
         self.client = self.make_client(fixture_docs)
+        self.client.cookies.update(cookies)
         self.assertEqual(self.client.post(action_url, json={"decision": "reject"}).status_code, 409)
         history = self.client.get(path).json()["messages"]
         self.assertEqual(len(history), 8)
@@ -272,6 +275,30 @@ class WebTest(unittest.TestCase):
         self.assertEqual(hits[0]["file"], "led.pdf")
         self.assertEqual(hits[0]["url"], "/files/docs/led.pdf#page=1")
         self.assertEqual(self.client.get("/api/rag/search", params={"q": " "}).status_code, 400)
+
+    def test_per_user_session_isolation_and_shared_demos(self):
+        # Shared session without owner.txt is visible to everyone.
+        orch = Orchestrator(self.root, fixture_vision, fixture_docs)
+        shared = orch.new_session()
+        client_a = TestClient(self.client.app)
+        client_b = TestClient(self.client.app)
+
+        private_a = client_a.post("/api/sessions").json()["id"]
+        private_b = client_b.post("/api/sessions").json()["id"]
+
+        ids_a = {item["id"] for item in client_a.get("/api/sessions").json()}
+        ids_b = {item["id"] for item in client_b.get("/api/sessions").json()}
+
+        self.assertIn(str(shared.id), ids_a)
+        self.assertIn(str(shared.id), ids_b)
+        self.assertIn(private_a, ids_a)
+        self.assertNotIn(private_b, ids_a)
+        self.assertIn(private_b, ids_b)
+        self.assertNotIn(private_a, ids_b)
+
+        self.assertEqual(client_b.get(f"/api/sessions/{private_a}").status_code, 404)
+        self.assertEqual(client_b.post(f"/api/sessions/{private_a}/messages", data={"text": "hi"}).status_code, 404)
+        self.assertEqual(client_a.get(f"/api/sessions/{private_a}").status_code, 200)
 
 
 if __name__ == "__main__":
